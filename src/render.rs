@@ -71,10 +71,36 @@ pub struct Frame {
 /// Draw `picture` in `style` over a `cols` x `rows` cell area. The picture keeps
 /// its aspect and is centred; cells outside it stay blank.
 pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
+    let cell = (options.cell.0.max(1), options.cell.1.max(1));
+    let samples = Samples::new(
+        picture,
+        usize::from(options.cols),
+        usize::from(options.rows),
+        cell,
+    );
+    draw(&samples, Some(picture), style, options)
+}
+
+/// Draw samples you made yourself ([`Samples::from_fn`]) in `style`. The grid size
+/// comes from the samples; `options.cols` and `options.rows` are ignored. The
+/// `image` style shows the samples themselves, scaled up by the terminal.
+pub fn render_samples(samples: &Samples, style: Style, options: &Options) -> Frame {
+    let options = Options {
+        cols: samples.cols() as u16,
+        rows: samples.rows() as u16,
+        ..*options
+    };
+    if style == Style::Image {
+        let picture = samples.to_image();
+        return draw(samples, Some(&picture), style, &options);
+    }
+    draw(samples, None, style, &options)
+}
+
+fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &Options) -> Frame {
     let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
     let cell = (options.cell.0.max(1), options.cell.1.max(1));
-    let samples = Samples::new(picture, cols, rows, cell);
-    let cells = Cells::new(&samples);
+    let cells = Cells::new(samples);
     let text = match style {
         Style::Ascii => cells.ascii(),
         Style::Edge => cells.edges(true),
@@ -97,7 +123,7 @@ pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
             cw = cw * 3 / 4;
             ch = ch * 3 / 4;
         }
-        if style == Style::Image {
+        if let (Style::Image, Some(picture)) = (style, picture) {
             // no finer than the picture itself: the terminal scales it up for free
             let fit = crate::sample::Fit::contain(
                 picture.dimensions(),
@@ -112,13 +138,14 @@ pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
         let mut image = RgbaImage::new(cols as u32 * cw, u32::from(layer_rows) * ch);
         let c = (cw, ch);
         match style {
-            Style::OverBraille => layers::braille(&samples, &mut image, c, 0.6),
-            Style::EdgeBraille => layers::braille(&samples, &mut image, c, 0.9),
-            Style::OverMini => layers::mini(&samples, &mut image, c, 1.3, 30.0),
-            Style::EdgeMini => layers::mini(&samples, &mut image, c, 1.2, 20.0),
-            Style::Mini => layers::mini(&samples, &mut image, c, 1.4, 30.0),
+            Style::OverBraille => layers::braille(samples, &mut image, c, 0.6),
+            Style::EdgeBraille => layers::braille(samples, &mut image, c, 0.9),
+            Style::OverMini => layers::mini(samples, &mut image, c, 1.3, 30.0),
+            Style::EdgeMini => layers::mini(samples, &mut image, c, 1.2, 20.0),
+            Style::Mini => layers::mini(samples, &mut image, c, 1.4, 30.0),
             Style::BrailleLetters => layers::letters(&cells, &mut image, c, 0.55),
             Style::Image => {
+                let picture = picture.expect("the image style always has a picture");
                 layers::picture(picture, &mut image, (cols as u32 * cw, rows as u32 * ch))
             }
             _ => unreachable!("text-only style"),
@@ -261,5 +288,34 @@ mod tests {
             "\x1b[3;5H\x1b[0m\x1b[38;2;1;2;3mab\x1b[0m \
              \x1b[4;5H\x1b[0m\x1b[38;2;9;9;9m\x1b[48;2;0;0;0m▀\x1b[0m \x1b[38;2;4;5;6mc\x1b[0m"
         );
+    }
+
+    #[test]
+    fn own_samples_draw_like_a_picture_of_them() {
+        // a disc of colour, sampled by the caller
+        let samples = Samples::from_fn(30, 15, |x, y| {
+            let (dx, dy) = (x as f32 - 30.0, (y as f32 - 30.0) / 2.0);
+            let inside = dx * dx + dy * dy < 20.0 * 20.0;
+            ([200.0, 120.0, 40.0], if inside { 1.0 } else { 0.0 })
+        });
+        assert_eq!((samples.cols(), samples.rows()), (30, 15));
+        let mut options = Options::new(1, 1, (8, 16));
+        options.layer_rows = Some(14);
+        for style in Style::ALL {
+            let frame = render_samples(&samples, style, &options);
+            assert_eq!(
+                (frame.cols, frame.rows, frame.cells.len()),
+                (30, 15, 450),
+                "{style:?}"
+            );
+            assert_eq!(frame.cell(0, 0), Cell::BLANK, "{style:?} corner is outside");
+            if let Some(layer) = &frame.layer {
+                assert_eq!(frame.layer_rows, 14);
+                if style != Style::Image {
+                    assert_eq!(layer.dimensions(), (240, 224), "{style:?}");
+                }
+                assert!(layer.pixels().any(|p| p[3] > 0), "{style:?}");
+            }
+        }
     }
 }

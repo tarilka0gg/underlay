@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.1] - 2026-12-12
+
+### Added
+- `Samples::from_fn` and `render_samples`: draw samples from your own sampler
+  (for example a rotating cover) so the layers line up with text you draw yourself.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

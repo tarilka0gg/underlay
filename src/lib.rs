@@ -29,5 +29,6 @@ mod style;
 pub mod term;
 mod text;
 
-pub use render::{Cell, Frame, Options, render};
+pub use render::{Cell, Frame, Options, render, render_samples};
+pub use sample::Samples;
 pub use style::Style;

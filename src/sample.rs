@@ -31,15 +31,18 @@ impl Fit {
     }
 }
 
+/// The picture at 2x4 points per cell (the Braille resolution). Build one from a
+/// picture with [`crate::render`], or from your own sampler with
+/// [`Samples::from_fn`] and draw it with [`crate::render_samples`].
 pub struct Samples {
-    pub width: usize,
-    pub height: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
     /// sRGB, 0..255.
-    pub rgb: Vec<[f32; 3]>,
+    pub(crate) rgb: Vec<[f32; 3]>,
     /// Coverage: 0 outside the picture, the picture's own alpha inside.
-    pub alpha: Vec<f32>,
+    pub(crate) alpha: Vec<f32>,
     /// Luma times coverage, 0..1.
-    pub luma: Vec<f32>,
+    pub(crate) luma: Vec<f32>,
 }
 
 pub fn luma(rgb: [f32; 3]) -> f32 {
@@ -61,6 +64,56 @@ pub fn resize(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
 }
 
 impl Samples {
+    /// Sample points per cell, across and down.
+    pub const PER_CELL: (usize, usize) = (PER_X, PER_Y);
+
+    /// Samples for a `cols` x `rows` grid from `sample(x, y)`, called for every
+    /// point (`x < cols * 2`, `y < rows * 4`, row by row). It returns the sRGB
+    /// colour (0..255) and coverage (0..1; 0 leaves the point empty). Use this
+    /// when you place the picture yourself, for example a rotating cover.
+    pub fn from_fn(
+        cols: usize,
+        rows: usize,
+        mut sample: impl FnMut(usize, usize) -> ([f32; 3], f32),
+    ) -> Samples {
+        let (width, height) = (cols * PER_X, rows * PER_Y);
+        let mut samples = Samples {
+            width,
+            height,
+            rgb: Vec::with_capacity(width * height),
+            alpha: Vec::with_capacity(width * height),
+            luma: Vec::with_capacity(width * height),
+        };
+        for y in 0..height {
+            for x in 0..width {
+                let (rgb, alpha) = sample(x, y);
+                let alpha = alpha.clamp(0.0, 1.0);
+                samples.rgb.push(rgb);
+                samples.alpha.push(alpha);
+                samples.luma.push(luma(rgb) * alpha);
+            }
+        }
+        samples
+    }
+
+    /// Cells across.
+    pub fn cols(&self) -> usize {
+        self.width / PER_X
+    }
+
+    /// Cells down.
+    pub fn rows(&self) -> usize {
+        self.height / PER_Y
+    }
+
+    /// The samples as a `cols * 2` x `rows * 4` picture.
+    pub fn to_image(&self) -> RgbaImage {
+        RgbaImage::from_fn(self.width as u32, self.height as u32, |x, y| {
+            let (c, a) = self.at(x as usize, y as usize);
+            image::Rgba([c[0] as u8, c[1] as u8, c[2] as u8, (a * 255.0) as u8])
+        })
+    }
+
     /// Samples for a `cols` x `rows` grid of `cell`-pixel cells.
     pub fn new(picture: &RgbaImage, cols: usize, rows: usize, cell: (u16, u16)) -> Samples {
         let (width, height) = (cols * PER_X, rows * PER_Y);

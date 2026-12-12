@@ -88,6 +88,10 @@ frame.write_text(&mut out, 0, 0);
 std::io::Write::write_all(&mut std::io::stdout(), &out)?;
 ```
 
+If you place the picture yourself (a spinning cover, a 3D view), sample it with
+`Samples::from_fn(cols, rows, |x, y| (srgb, coverage))` at 2x4 points per cell and draw it
+with `render_samples`; the layer then lines up exactly with your own text.
+
 `Frame` holds the text as cells (character, foreground, background) if you draw it
 with your own TUI library, plus the optional layer image. `underlay::term` (Unix) has
 raw mode, the capability probe and key decoding used by the viewer. Build the library
