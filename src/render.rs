@@ -1,0 +1,265 @@
+use crate::layers;
+use crate::sample::Samples;
+use crate::style::Style;
+use crate::text::Cells;
+use image::RgbaImage;
+use std::io::Write;
+
+/// One terminal cell of the text layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub fg: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
+}
+
+impl Cell {
+    /// Empty and uncoloured: the layer under it (or the terminal background) shows.
+    pub const BLANK: Cell = Cell {
+        ch: ' ',
+        fg: None,
+        bg: None,
+    };
+
+    pub fn fg(ch: char, fg: [u8; 3]) -> Cell {
+        Cell {
+            ch,
+            fg: Some(fg),
+            bg: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub cols: u16,
+    pub rows: u16,
+    /// Terminal cell size in pixels: the layer is drawn at this size, so the
+    /// terminal shows it unscaled.
+    pub cell: (u16, u16),
+    /// Rows of the layer to draw from the top (default: all). Ghostty drops an image
+    /// under text once it reaches the last screen row and that row holds text, so a
+    /// picture that runs to the bottom of the screen should stop one row short.
+    pub layer_rows: Option<u16>,
+    /// Upper bound for the layer in pixels; above it the layer is drawn with smaller
+    /// cells and the terminal scales it up.
+    pub max_layer_pixels: u32,
+}
+
+impl Options {
+    pub fn new(cols: u16, rows: u16, cell: (u16, u16)) -> Options {
+        Options {
+            cols,
+            rows,
+            cell,
+            layer_rows: None,
+            max_layer_pixels: 8_000_000,
+        }
+    }
+}
+
+pub struct Frame {
+    pub cols: u16,
+    pub rows: u16,
+    /// Row-major, `cols * rows`.
+    pub cells: Vec<Cell>,
+    /// The image to place under the text over `cols` x `layer_rows` cells.
+    pub layer: Option<RgbaImage>,
+    pub layer_rows: u16,
+}
+
+/// Draw `picture` in `style` over a `cols` x `rows` cell area. The picture keeps
+/// its aspect and is centred; cells outside it stay blank.
+pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
+    let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
+    let cell = (options.cell.0.max(1), options.cell.1.max(1));
+    let samples = Samples::new(picture, cols, rows, cell);
+    let cells = Cells::new(&samples);
+    let text = match style {
+        Style::Ascii => cells.ascii(),
+        Style::Edge => cells.edges(true),
+        Style::Braille => cells.braille(255.0),
+        Style::Hybrid => cells.hybrid(),
+        Style::Half => cells.half(),
+        Style::Mix => cells.mix(),
+        Style::OverBraille | Style::OverMini => cells.letters(),
+        Style::EdgeBraille | Style::EdgeMini => cells.edges(false),
+        Style::BrailleLetters => cells.braille(255.0),
+        Style::Mini | Style::Image => vec![Cell::BLANK; cols * rows],
+    };
+    let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
+    let layer = (style.has_layer() && cols > 0 && layer_rows > 0).then(|| {
+        // shrink the layer's cells when the whole layer would be too big
+        let (mut cw, mut ch) = (u32::from(cell.0), u32::from(cell.1));
+        let area =
+            |cw: u32, ch: u32| cols as u64 * u64::from(cw) * u64::from(layer_rows) * u64::from(ch);
+        while area(cw, ch) > u64::from(options.max_layer_pixels) && cw > 2 && ch > 4 {
+            cw = cw * 3 / 4;
+            ch = ch * 3 / 4;
+        }
+        if style == Style::Image {
+            // no finer than the picture itself: the terminal scales it up for free
+            let fit = crate::sample::Fit::contain(
+                picture.dimensions(),
+                (cols as f32 * cw as f32, rows as f32 * ch as f32),
+            );
+            let shrink = (picture.width() as f32 / fit.width.max(1.0)).min(1.0);
+            if shrink < 1.0 {
+                cw = ((cw as f32 * shrink).round() as u32).max(1);
+                ch = ((ch as f32 * shrink).round() as u32).max(1);
+            }
+        }
+        let mut image = RgbaImage::new(cols as u32 * cw, u32::from(layer_rows) * ch);
+        let c = (cw, ch);
+        match style {
+            Style::OverBraille => layers::braille(&samples, &mut image, c, 0.6),
+            Style::EdgeBraille => layers::braille(&samples, &mut image, c, 0.9),
+            Style::OverMini => layers::mini(&samples, &mut image, c, 1.3, 30.0),
+            Style::EdgeMini => layers::mini(&samples, &mut image, c, 1.2, 20.0),
+            Style::Mini => layers::mini(&samples, &mut image, c, 1.4, 30.0),
+            Style::BrailleLetters => layers::letters(&cells, &mut image, c, 0.55),
+            Style::Image => {
+                layers::picture(picture, &mut image, (cols as u32 * cw, rows as u32 * ch))
+            }
+            _ => unreachable!("text-only style"),
+        }
+        image
+    });
+    Frame {
+        cols: options.cols,
+        rows: options.rows,
+        cells: text,
+        layer,
+        layer_rows,
+    }
+}
+
+impl Frame {
+    pub fn cell(&self, col: u16, row: u16) -> Cell {
+        self.cells[usize::from(row) * usize::from(self.cols) + usize::from(col)]
+    }
+
+    /// Append the text as ANSI escapes, its top-left corner at the 0-based cell
+    /// (`col`, `row`). Colours are only sent when they change; blank cells clear
+    /// their colour so the layer shows through.
+    pub fn write_text(&self, out: &mut Vec<u8>, col: u16, row: u16) {
+        for r in 0..self.rows {
+            let _ = write!(out, "\x1b[{};{}H\x1b[0m", row + r + 1, col + 1);
+            let (mut fg, mut bg) = (None, None);
+            for c in 0..self.cols {
+                let cell = self.cell(c, r);
+                if cell.fg.is_none() && fg.is_some() || cell.bg.is_none() && bg.is_some() {
+                    out.extend_from_slice(b"\x1b[0m");
+                    (fg, bg) = (None, None);
+                }
+                if cell.fg != fg
+                    && let Some([r, g, b]) = cell.fg
+                {
+                    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
+                }
+                if cell.bg != bg
+                    && let Some([r, g, b]) = cell.bg
+                {
+                    let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
+                }
+                (fg, bg) = (cell.fg, cell.bg);
+                let mut utf8 = [0; 4];
+                out.extend_from_slice(cell.ch.encode_utf8(&mut utf8).as_bytes());
+            }
+        }
+        out.extend_from_slice(b"\x1b[0m");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn picture() -> RgbaImage {
+        RgbaImage::from_fn(120, 90, |x, y| {
+            let (dx, dy) = (x as f32 - 60.0, y as f32 - 45.0);
+            if dx * dx + dy * dy < 40.0 * 40.0 {
+                Rgba([(x * 2) as u8, (y * 2) as u8, 200, 255])
+            } else {
+                Rgba([20, 20, 30, 255])
+            }
+        })
+    }
+
+    #[test]
+    fn every_style_fills_its_grid_and_layered_styles_draw_a_layer() {
+        let options = Options::new(40, 20, (10, 20));
+        for style in Style::ALL {
+            let frame = render(&picture(), style, &options);
+            assert_eq!(frame.cells.len(), 40 * 20, "{style:?}");
+            match &frame.layer {
+                Some(layer) => {
+                    assert!(style.has_layer());
+                    let (w, h) = layer.dimensions();
+                    if style == Style::Image {
+                        // drawn at the picture's resolution, still a whole cell grid
+                        assert!(
+                            w <= 400 && h <= 400 && w % 40 == 0 && h % 20 == 0,
+                            "{w}x{h}"
+                        );
+                    } else {
+                        assert_eq!((w, h), (400, 400), "{style:?}");
+                    }
+                    let drawn = layer.pixels().filter(|p| p[3] > 0).count();
+                    assert!(drawn > (w * h) as usize / 50, "{style:?} drew {drawn}");
+                }
+                None => assert!(!style.has_layer(), "{style:?}"),
+            }
+            if !matches!(style, Style::Mini | Style::Image) {
+                assert!(
+                    frame.cells.iter().any(|c| c.ch != ' '),
+                    "{style:?} has text"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_layer_can_stop_short_and_shrinks_when_too_big() {
+        let mut options = Options::new(40, 20, (10, 20));
+        options.layer_rows = Some(19);
+        let frame = render(&picture(), Style::OverMini, &options);
+        assert_eq!(frame.layer.as_ref().unwrap().dimensions(), (400, 380));
+        assert_eq!(frame.layer_rows, 19);
+        options.max_layer_pixels = 100_000;
+        let frame = render(&picture(), Style::OverBraille, &options);
+        let (w, h) = frame.layer.as_ref().unwrap().dimensions();
+        assert!(w * h <= 100_000 && w % 40 == 0 && h % 19 == 0, "{w}x{h}");
+    }
+
+    #[test]
+    fn text_output_positions_rows_and_skips_repeated_colours() {
+        let frame = Frame {
+            cols: 3,
+            rows: 2,
+            cells: vec![
+                Cell::fg('a', [1, 2, 3]),
+                Cell::fg('b', [1, 2, 3]),
+                Cell::BLANK,
+                Cell {
+                    ch: '▀',
+                    fg: Some([9, 9, 9]),
+                    bg: Some([0, 0, 0]),
+                },
+                Cell::BLANK,
+                Cell::fg('c', [4, 5, 6]),
+            ],
+            layer: None,
+            layer_rows: 0,
+        };
+        let mut out = Vec::new();
+        frame.write_text(&mut out, 4, 2);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "\x1b[3;5H\x1b[0m\x1b[38;2;1;2;3mab\x1b[0m \
+             \x1b[4;5H\x1b[0m\x1b[38;2;9;9;9m\x1b[48;2;0;0;0m▀\x1b[0m \x1b[38;2;4;5;6mc\x1b[0m"
+        );
+    }
+}
