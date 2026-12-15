@@ -2,7 +2,7 @@
 //! nothing, so the terminal background shows through.
 
 use crate::atlas::{self, Atlas};
-use crate::sample::{self, Fit, PER_X, PER_Y, Samples, luma};
+use crate::sample::{self, Fit, PER_X, PER_Y, Samples};
 use crate::text::{BAYER, Cells};
 use image::RgbaImage;
 
@@ -82,17 +82,28 @@ pub fn mini(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32, lif
         let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
         for half in 0..2 {
             let y = r * 2 + half;
+            // the letter's two samples, one under the other
+            let (top, bottom) = (y * 2 * s.width, (y * 2 + 1) * s.width);
+            if bottom + s.width > s.px.len() {
+                break;
+            }
             for x in 0..s.width {
-                let (c, cov) = s.mean(x, y * 2, 1, 2);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let level = luma(c) * cov;
+                // luma(mean colour) x coverage is the mean of the samples'
+                // luma x alpha: decide on the letter before any colour work
+                let level = (s.luma[top + x] + s.luma[bottom + x]) * 0.5;
                 let index = ((level * atlas::MINI_CHARS as f32) as usize).min(atlas::MINI_CHARS - 1);
                 if index == 0 {
                     continue;
                 }
-                let col = scale(c, gain, lift);
+                let (p, q) = (s.px[top + x], s.px[bottom + x]);
+                let (a, b) = (f32::from(p[3]), f32::from(q[3]));
+                let weight = a + b;
+                if weight <= 0.0 {
+                    continue;
+                }
+                let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / weight;
+                let col = scale([mix(0), mix(1), mix(2)], gain, lift);
+                let cov = weight * (0.5 / 255.0);
                 // glyphs start on whole pixels inside their terminal cell
                 let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
                 let oy = half * gh as usize;
