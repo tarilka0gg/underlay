@@ -38,15 +38,58 @@ pub struct Samples {
     pub(crate) width: usize,
     pub(crate) height: usize,
     /// sRGB, 0..255.
-    pub(crate) rgb: Vec<[f32; 3]>,
-    /// Coverage: 0 outside the picture, the picture's own alpha inside.
-    pub(crate) alpha: Vec<f32>,
+    /// sRGB and coverage (0 outside the picture, the picture's own alpha
+    /// inside), 0..255: 4 bytes a sample, where f32s took 16.
+    pub(crate) px: Vec<[u8; 4]>,
     /// Luma times coverage, 0..1.
     pub(crate) luma: Vec<f32>,
 }
 
 pub fn luma(rgb: [f32; 3]) -> f32 {
     (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255.0
+}
+
+/// A sample's colour (0..255) and coverage (0..1) in 4 bytes.
+#[inline]
+fn pack(rgb: [f32; 3], alpha: f32) -> [u8; 4] {
+    let q = |v: f32| v.clamp(0.0, 255.0).round() as u8;
+    [q(rgb[0]), q(rgb[1]), q(rgb[2]), q(alpha * 255.0)]
+}
+
+/// BT.709 TV-range YUV to sRGB in 16.16 fixed point: five 256-entry tables,
+/// so a pixel costs adds and shifts (the float version took 8 ms a frame).
+struct YuvTables {
+    y: [i32; 256],
+    rv: [i32; 256],
+    gu: [i32; 256],
+    gv: [i32; 256],
+    bu: [i32; 256],
+}
+
+impl YuvTables {
+    fn new() -> YuvTables {
+        let fix = |v: f32| (v * 65536.0).round() as i32;
+        let luma = |i: usize| (i as f32 - 16.0) * (255.0 / 219.0);
+        let chroma = |i: usize| (i as f32 - 128.0) * (255.0 / 224.0);
+        YuvTables {
+            y: std::array::from_fn(|i| fix(luma(i)) + 32768),
+            rv: std::array::from_fn(|i| fix(1.5748 * chroma(i))),
+            gu: std::array::from_fn(|i| fix(-0.1873 * chroma(i))),
+            gv: std::array::from_fn(|i| fix(-0.4681 * chroma(i))),
+            bu: std::array::from_fn(|i| fix(1.8556 * chroma(i))),
+        }
+    }
+
+    #[inline]
+    fn rgb(&self, y: u8, u: u8, v: u8) -> [u8; 3] {
+        let l = self.y[usize::from(y)];
+        let c = |v: i32| (v >> 16).clamp(0, 255) as u8;
+        [
+            c(l + self.rv[usize::from(v)]),
+            c(l + self.gu[usize::from(u)] + self.gv[usize::from(v)]),
+            c(l + self.bu[usize::from(u)]),
+        ]
+    }
 }
 
 /// Resize with an area average when shrinking a lot (fast and alias-free), a
@@ -80,16 +123,14 @@ impl Samples {
         let mut samples = Samples {
             width,
             height,
-            rgb: Vec::with_capacity(width * height),
-            alpha: Vec::with_capacity(width * height),
+            px: Vec::with_capacity(width * height),
             luma: Vec::with_capacity(width * height),
         };
         for y in 0..height {
             for x in 0..width {
                 let (rgb, alpha) = sample(x, y);
                 let alpha = alpha.clamp(0.0, 1.0);
-                samples.rgb.push(rgb);
-                samples.alpha.push(alpha);
+                samples.px.push(pack(rgb, alpha));
                 samples.luma.push(luma(rgb) * alpha);
             }
         }
@@ -105,8 +146,7 @@ impl Samples {
         let mut samples = Samples {
             width,
             height,
-            rgb: vec![[0.0; 3]; width * height],
-            alpha: vec![0.0; width * height],
+            px: vec![[0; 4]; width * height],
             luma: vec![0.0; width * height],
         };
         let pw = picture.width() as usize;
@@ -119,15 +159,52 @@ impl Samples {
         for y in 0..down {
             let src = &raw[y * pw * 4..(y * pw + across) * 4];
             let at = (top + y) * width + left;
-            let rgb = &mut samples.rgb[at..at + across];
-            let alpha = &mut samples.alpha[at..at + across];
+            let px = &mut samples.px[at..at + across];
             let lum = &mut samples.luma[at..at + across];
             for (i, p) in src.chunks_exact(4).enumerate() {
                 let c = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
-                let a = f32::from(p[3]) * (1.0 / 255.0);
-                rgb[i] = c;
-                alpha[i] = a;
-                lum[i] = luma(c) * a;
+                px[i] = [p[0], p[1], p[2], p[3]];
+                lum[i] = luma(c) * f32::from(p[3]) * (1.0 / 255.0);
+            }
+        }
+        samples
+    }
+
+    /// Like [`Samples::from_rgba`] for a planar YUV 4:2:0 picture (I420: the
+    /// `width` x `height` luma plane, then the two chroma planes at half size,
+    /// rounded up), BT.709 with TV range (16-235), as video decoders give it.
+    /// A third of the bytes of RGBA to decode, pipe and keep.
+    pub fn from_yuv420(planes: &[u8], width: u32, height: u32, cols: usize, rows: usize, left: usize, top: usize) -> Samples {
+        let (gw, gh) = (cols * PER_X, rows * PER_Y);
+        let mut samples = Samples {
+            width: gw,
+            height: gh,
+            px: vec![[0; 4]; gw * gh],
+            luma: vec![0.0; gw * gh],
+        };
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        if planes.len() < w * h + 2 * cw * ch {
+            return samples;
+        }
+        let (y_plane, chroma) = planes.split_at(w * h);
+        let (u_plane, v_plane) = chroma.split_at(cw * ch);
+        let across = w.min(gw.saturating_sub(left));
+        let down = h.min(gh.saturating_sub(top));
+        let t = YuvTables::new();
+        for y in 0..down {
+            let ys = &y_plane[y * w..y * w + across];
+            let us = &u_plane[(y / 2) * cw..];
+            let vs = &v_plane[(y / 2) * cw..];
+            let at = (top + y) * gw + left;
+            let px = &mut samples.px[at..at + across];
+            let lum = &mut samples.luma[at..at + across];
+            for x in 0..across {
+                let p = t.rgb(ys[x], us[x / 2], vs[x / 2]);
+                px[x] = [p[0], p[1], p[2], 255];
+                // `luma` with integer weights: one multiply in float
+                let l = 2126 * u32::from(p[0]) + 7152 * u32::from(p[1]) + 722 * u32::from(p[2]);
+                lum[x] = l as f32 * (1.0 / (10_000.0 * 255.0));
             }
         }
         samples
@@ -157,8 +234,7 @@ impl Samples {
         let mut samples = Samples {
             width,
             height,
-            rgb: vec![[0.0; 3]; width * height],
-            alpha: vec![0.0; width * height],
+            px: vec![[0; 4]; width * height],
             luma: vec![0.0; width * height],
         };
         if width == 0 || height == 0 {
@@ -181,17 +257,16 @@ impl Samples {
         for (x, y, p) in small.enumerate_pixels() {
             let i = (oy + y as usize) * width + ox + x as usize;
             let rgb = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
-            let a = f32::from(p[3]) / 255.0;
-            samples.rgb[i] = rgb;
-            samples.alpha[i] = a;
-            samples.luma[i] = luma(rgb) * a;
+            samples.px[i] = [p[0], p[1], p[2], p[3]];
+            samples.luma[i] = luma(rgb) * f32::from(p[3]) / 255.0;
         }
         samples
     }
 
     pub fn at(&self, x: usize, y: usize) -> ([f32; 3], f32) {
         let i = y * self.width + x;
-        (self.rgb[i], self.alpha[i])
+        let p = self.px[i];
+        ([f32::from(p[0]), f32::from(p[1]), f32::from(p[2])], f32::from(p[3]) * (1.0 / 255.0))
     }
 
     /// Alpha-weighted mean colour and mean coverage of a block of samples.
@@ -218,6 +293,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn from_yuv420_converts_bt709_tv_range() {
+        // 3x2 picture (odd width: chroma planes 2x1), at (1, 0) in a 4x4 grid
+        let (w, h) = (3usize, 2usize);
+        let mut planes = vec![235u8; w * h]; // white luma
+        planes[0] = 16; // black at (0, 0)
+        planes.extend([128u8, 128]); // U: neutral
+        planes.extend([128u8, 240]); // V: neutral left, full red right
+        let s = Samples::from_yuv420(&planes, 3, 2, 2, 1, 1, 0);
+        assert_eq!(s.at(0, 0).1, 0.0);
+        assert_eq!(s.at(1, 0), ([0.0, 0.0, 0.0], 1.0));
+        let (white, a) = s.at(2, 1);
+        assert_eq!((white, a), ([255.0; 3], 1.0));
+        let (pink, _) = s.at(3, 0); // white luma with full V chroma
+        // G = 255 - 0.4681 * 127.5 = 195.3; R and B clip at 255
+        assert_eq!(pink, [255.0, 195.0, 255.0]);
+        assert_eq!(s.at(1, 2).1, 0.0, "below the picture");
+    }
+
+    #[test]
     fn from_rgba_places_the_picture_as_it_is() {
         let picture = RgbaImage::from_pixel(6, 4, image::Rgba([255, 0, 0, 255]));
         // 5x2 cells: a 10x8 grid, the 6x4 picture at (2, 5): its last row is cut
@@ -228,7 +322,7 @@ mod tests {
         assert_eq!(s.at(2, 5), ([255.0, 0.0, 0.0], 1.0));
         assert_eq!(s.at(7, 7), ([255.0, 0.0, 0.0], 1.0));
         assert_eq!(s.at(8, 7).1, 0.0);
-        assert_eq!(s.alpha.iter().filter(|a| **a > 0.0).count(), 6 * 3);
+        assert_eq!(s.px.iter().filter(|p| p[3] > 0).count(), 6 * 3);
     }
 
     #[test]
@@ -240,7 +334,7 @@ mod tests {
         assert_eq!(s.at(0, 20).1, 0.0);
         assert_eq!(s.at(79, 20).1, 0.0);
         assert_eq!(s.at(40, 20).1, 1.0);
-        let covered = s.alpha.iter().filter(|a| **a > 0.0).count();
+        let covered = s.px.iter().filter(|p| p[3] > 0).count();
         assert_eq!(
             covered,
             40 * 40,

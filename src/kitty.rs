@@ -29,8 +29,10 @@ impl Transfer {
 }
 
 /// Shared memory objects the terminal may not have taken yet; older ones are
-/// unlinked (the terminal unlinks each object it reads).
-const KEEP: usize = 8;
+/// unlinked (the terminal unlinks each object it reads). A terminal takes a
+/// picture within a frame or two; each kept one can be a full-screen layer
+/// (12 MB at 2250x1320), held in RAM if the terminal never reads it.
+const KEEP: usize = 3;
 
 /// One image slot: each [`Kitty::place`] replaces the previous picture of this id.
 pub struct Kitty {
@@ -104,6 +106,31 @@ impl Drop for Kitty {
             shm::unlink(&name);
         }
     }
+}
+
+/// Unlink shared memory pictures left by programs that ended without
+/// dropping their [`Kitty`] (killed, or their terminal closed): they stay in
+/// RAM until reboot otherwise. Call once at start. Linux only (`/dev/shm`).
+pub fn remove_stale() -> usize {
+    #[cfg(unix)]
+    {
+        let Ok(dir) = std::fs::read_dir("/dev/shm") else { return 0 };
+        let mut removed = 0;
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("underlay-")) else { continue };
+            let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<i32>().ok()) else { continue };
+            let alive = rustix::process::Pid::from_raw(pid)
+                .is_some_and(|p| !matches!(rustix::process::test_kill_process(p), Err(rustix::io::Errno::SRCH)));
+            if !alive {
+                shm::unlink(&format!("/underlay-{rest}"));
+                removed += 1;
+            }
+        }
+        removed
+    }
+    #[cfg(not(unix))]
+    0
 }
 
 /// Remove every image this program placed.

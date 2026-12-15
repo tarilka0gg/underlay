@@ -34,6 +34,16 @@ fn main() {
         ([f32::from(p[0]), f32::from(p[1]), f32::from(p[2])], 1.0)
     });
     time("render_samples only", || render_samples(&s0, Style::Mini, &opts));
+    // the same grid from an I420 frame, as ytcli gets it from ffmpeg
+    let (fw, fh) = (1467u32, 660u32);
+    let planes = vec![128u8; (fw * fh) as usize + 2 * (fw.div_ceil(2) * fh.div_ceil(2)) as usize];
+    let t = Instant::now();
+    for _ in 0..30 { std::hint::black_box(Samples::from_yuv420(&planes, fw, fh, usize::from(cols), usize::from(rows), 16, 0)); }
+    println!("from_yuv420 {fw}x{fh}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / 30.0);
+    let rgba = RgbaImage::new(fw, fh);
+    let t = Instant::now();
+    for _ in 0..30 { std::hint::black_box(Samples::from_rgba(&rgba, usize::from(cols), usize::from(rows), 16, 0)); }
+    println!("from_rgba {fw}x{fh}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / 30.0);
     let t = Instant::now();
     for _ in 0..30 { std::hint::black_box(RgbaImage::new(2250, 1320)); }
     println!("12 MB zeroed image: {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / 30.0);
