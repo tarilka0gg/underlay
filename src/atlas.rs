@@ -46,12 +46,24 @@ pub fn glyphs(atlas: Atlas, width: u32, height: u32) -> Glyphs {
         .expect("embedded glyph atlas")
         .to_luma8();
     let cell = sheet.width() / atlas.len() as u32;
+    // the small letters lose the font's empty rows above and below their ink:
+    // a few pixels tall, those rows would stripe the picture
+    let (top, rows) = match atlas {
+        Atlas::Mini => ink_rows(&sheet),
+        Atlas::Letters => (0, sheet.height()),
+    };
     let glyphs: Glyphs = Arc::new(
         (0..atlas.len() as u32)
             .map(|i| {
-                let glyph =
-                    imageops::crop_imm(&sheet, i * cell, 0, cell, sheet.height()).to_image();
-                imageops::resize(&glyph, width, height, FilterType::Triangle)
+                let glyph = imageops::crop_imm(&sheet, i * cell, top, cell, rows).to_image();
+                let small = imageops::resize(&glyph, width, height, FilterType::Triangle);
+                if atlas == Atlas::Mini && (width < 3 || height < 6) {
+                    // too small to read as a letter: an even block of the
+                    // same ink, which keeps the brightness without stripes
+                    let mean = small.pixels().map(|p| u32::from(p[0])).sum::<u32>() / (width * height);
+                    return GrayImage::from_pixel(width, height, image::Luma([mean as u8]));
+                }
+                small
             })
             .collect(),
     );
@@ -61,6 +73,14 @@ pub fn glyphs(atlas: Atlas, width: u32, height: u32) -> Glyphs {
     }
     cache.insert((atlas, width, height), Arc::clone(&glyphs));
     glyphs
+}
+
+/// First row and number of rows that hold any ink.
+fn ink_rows(sheet: &GrayImage) -> (u32, u32) {
+    let inked = |y: u32| (0..sheet.width()).any(|x| sheet.get_pixel(x, y)[0] > 0);
+    let Some(top) = (0..sheet.height()).find(|&y| inked(y)) else { return (0, sheet.height()) };
+    let bottom = (0..sheet.height()).rev().find(|&y| inked(y)).unwrap_or(top);
+    (top, bottom + 1 - top)
 }
 
 #[cfg(test)]
@@ -79,5 +99,25 @@ mod tests {
                 "sorted by ink"
             );
         }
+    }
+
+    #[test]
+    fn small_letters_fill_their_box_top_to_bottom() {
+        let glyphs = glyphs(Atlas::Mini, 6, 12);
+        let full = &glyphs[MINI_CHARS - 1];
+        let row_ink = |y: u32| (0..full.width()).map(|x| u32::from(full.get_pixel(x, y)[0])).sum::<u32>();
+        assert!(row_ink(0) > 0, "ink in the first row");
+        assert!(row_ink(full.height() - 1) > 0, "ink in the last row");
+    }
+
+    #[test]
+    fn tiny_letters_become_even_blocks_in_ink_order() {
+        let glyphs = glyphs(Atlas::Mini, 2, 4);
+        for g in glyphs.iter() {
+            let first = g.get_pixel(0, 0)[0];
+            assert!(g.pixels().all(|p| p[0] == first), "even");
+        }
+        assert_eq!(glyphs[0].get_pixel(0, 0)[0], 0, "space stays empty");
+        assert!(glyphs[MINI_CHARS - 1].get_pixel(0, 0)[0] > glyphs[1].get_pixel(0, 0)[0]);
     }
 }

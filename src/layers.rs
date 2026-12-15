@@ -68,8 +68,13 @@ pub(crate) fn braille(s: &Samples, mut canvas: Canvas, cell: (u32, u32), gain: f
 /// Each row of cells is its own band of pixels, so big layers are drawn on
 /// several threads.
 pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lift: f32) {
+    // two letters across and two down fill the cell exactly: with an odd
+    // size the second one takes the extra pixel (a 7 px cell: 3 + 4), else a
+    // blank line stripes every cell
     let (gw, gh) = ((cell.0 / 2).max(1), (cell.1 / 2).max(1));
-    let glyphs = atlas::glyphs(Atlas::Mini, gw, gh);
+    let (gw2, gh2) = ((cell.0 - gw).max(1), (cell.1 - gh).max(1));
+    // the four letter sizes: index (x % 2) + 2 * half
+    let sets = [(gw, gh), (gw2, gh), (gw, gh2), (gw2, gh2)].map(|(w, h)| atlas::glyphs(Atlas::Mini, w, h));
     let (width, height) = (canvas.width, canvas.height);
     let band = width * cell.1 as usize * 4;
     if band == 0 {
@@ -78,14 +83,16 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     // a small letter covers 1 x 2 samples; two letter rows per cell row
     let cell_rows = (s.height / 4).min(height.div_ceil(cell.1 as usize));
     // each letter's lit pixels: (x, y, alpha), so drawing skips the blanks
-    let lit: Vec<Vec<(usize, usize, f32)>> = glyphs
-        .iter()
-        .map(|g| {
-            let gw = g.width() as usize;
-            let raw = g.as_raw();
-            (0..raw.len()).filter(|&i| raw[i] > 0).map(|i| (i % gw, i / gw, f32::from(raw[i]))).collect()
-        })
-        .collect();
+    let lit = sets.each_ref().map(|glyphs| {
+        glyphs
+            .iter()
+            .map(|g| {
+                let gw = g.width() as usize;
+                let raw = g.as_raw();
+                (0..raw.len()).filter(|&i| raw[i] > 0).map(|i| (i % gw, i / gw, f32::from(raw[i]))).collect()
+            })
+            .collect::<Vec<Vec<(usize, usize, f32)>>>()
+    });
     let draw_row = |r: usize, buf: &mut [u8]| {
         let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
         for half in 0..2 {
@@ -116,15 +123,16 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
                 let oy = half * gh as usize;
                 let (cw, ch) = (canvas.width, canvas.height);
-                let glyph = &glyphs[index];
+                let set = x % 2 + 2 * half;
+                let glyph = &sets[set][index];
                 if ox + glyph.width() as usize <= cw && oy + glyph.height() as usize <= ch {
-                    for &(dx, dy, a) in &lit[index] {
+                    for &(dx, dy, a) in &lit[set][index] {
                         let i = ((oy + dy) * cw + ox + dx) * 4;
                         canvas.buf[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], (a * cov) as u8]);
                     }
                 } else {
                     // a letter cut by the layer's edge
-                    for &(dx, dy, a) in &lit[index] {
+                    for &(dx, dy, a) in &lit[set][index] {
                         let (px, py) = (ox + dx, oy + dy);
                         if px < cw && py < ch {
                             let i = (py * cw + px) * 4;
