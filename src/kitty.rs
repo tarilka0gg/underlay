@@ -101,7 +101,17 @@ impl Kitty {
         self.send(out, size, (col, row, cols, rows, under), Source::Fill(&mut once))
     }
 
-    fn send(&mut self, out: &mut Vec<u8>, (w, h): (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
+    fn send(&mut self, out: &mut Vec<u8>, size: (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
+        // on failure take back the cursor save and move written so far
+        let mark = out.len();
+        let sent = self.send_at(out, size, at, pixels);
+        if sent.is_err() {
+            out.truncate(mark);
+        }
+        sent
+    }
+
+    fn send_at(&mut self, out: &mut Vec<u8>, (w, h): (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
         let (col, row, cols, rows, under) = at;
         let len = w as usize * h as usize * 4;
         let id = self.id;
