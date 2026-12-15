@@ -203,12 +203,15 @@ impl Samples {
         let mut samples = Samples {
             width: gw,
             height: gh,
-            px: crate::pool::take(&crate::pool::PIXELS, gw * gh),
-            luma: crate::pool::take(&crate::pool::FLOATS, gw * gh),
+            // every sample is written below (the picture or a blank margin)
+            px: crate::pool::take_dirty(&crate::pool::PIXELS, gw * gh),
+            luma: crate::pool::take_dirty(&crate::pool::FLOATS, gw * gh),
         };
         let (w, h) = (width as usize, height as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         if planes.len() < w * h + 2 * cw * ch {
+            samples.px.fill([0; 4]);
+            samples.luma.fill(0.0);
             return samples;
         }
         let (y_plane, chroma) = planes.split_at(w * h);
@@ -216,6 +219,18 @@ impl Samples {
         let across = w.min(gw.saturating_sub(left));
         let down = h.min(gh.saturating_sub(top));
         let t = YuvTables::new();
+        // blank (transparent) outside the picture
+        let blank = |samples: &mut Samples, from: usize, to: usize| {
+            samples.px[from..to].fill([0; 4]);
+            samples.luma[from..to].fill(0.0);
+        };
+        blank(&mut samples, 0, top.min(gh) * gw);
+        blank(&mut samples, (top + down).min(gh) * gw, gh * gw);
+        for y in 0..down {
+            let row = (top + y) * gw;
+            blank(&mut samples, row, row + left.min(gw));
+            blank(&mut samples, (row + left + across).min(row + gw), row + gw);
+        }
         for y in 0..down {
             let ys = &y_plane[y * w..y * w + across];
             let us = &u_plane[(y / 2) * cw..];
@@ -397,6 +412,30 @@ mod tests {
             for x in 0..w {
                 let p = t.rgb(yp[y * w + x], up[(y / 2) * cw + x / 2], vp[(y / 2) * cw + x / 2]);
                 assert_eq!(s.px[y * s.width + x], [p[0], p[1], p[2], 255], "pixel {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_reused_buffer_leaves_nothing_of_the_last_frame() {
+        // big enough for the buffer pool (1 MiB+)
+        let (cols, rows) = (256, 128);
+        let (gw, gh) = (cols * PER_X, rows * PER_Y);
+        let frame = |w: usize, h: usize, value: u8| vec![value; w * h + 2 * w.div_ceil(2) * h.div_ceil(2)];
+        // a bright frame over the whole grid, then given back to the pool
+        drop(Samples::from_yuv420(&frame(gw, gh, 200), gw as u32, gh as u32, cols, rows, 0, 0));
+        // a small letterboxed one may get that buffer
+        let (w, h, left, top) = (101, 57, 30, 40);
+        let s = Samples::from_yuv420(&frame(w, h, 128), w as u32, h as u32, cols, rows, left, top);
+        for y in 0..gh {
+            for x in 0..gw {
+                let inside = (left..left + w).contains(&x) && (top..top + h).contains(&y);
+                let i = y * gw + x;
+                if inside {
+                    assert_eq!(s.px[i][3], 255, "picture at {x},{y}");
+                } else {
+                    assert_eq!((s.px[i], s.luma[i]), ([0; 4], 0.0), "blank at {x},{y}");
+                }
             }
         }
     }

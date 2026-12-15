@@ -31,6 +31,22 @@ pub(crate) fn take<T: Copy + Default>(pool: &Mutex<Vec<Vec<T>>>, n: usize) -> Ve
     vec![T::default(); n]
 }
 
+/// `n` items with whatever a kept buffer held (zeros when new): for a
+/// caller that writes every item, so clearing first would be wasted.
+pub(crate) fn take_dirty<T: Copy + Default>(pool: &Mutex<Vec<Vec<T>>>, n: usize) -> Vec<T> {
+    if n * size_of::<T>() >= MIN_BYTES {
+        let mut kept = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = kept.iter().position(|v| v.capacity() >= n && v.capacity() <= n * 2) {
+            let mut v = kept.swap_remove(i);
+            drop(kept);
+            v.truncate(n);
+            v.resize(n, T::default());
+            return v;
+        }
+    }
+    vec![T::default(); n]
+}
+
 /// Keep `v` for a later [`take`] if it is big and there is room.
 pub(crate) fn give<T>(pool: &Mutex<Vec<Vec<T>>>, v: Vec<T>) {
     if v.capacity() * size_of::<T>() < MIN_BYTES {
