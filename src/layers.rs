@@ -83,9 +83,12 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         .map(|g| {
             let gw = g.width() as usize;
             let raw = g.as_raw();
-            (0..raw.len()).filter(|&i| raw[i] > 0).map(|i| (i % gw, i / gw, f32::from(raw[i]))).collect()
+            (0..raw.len()).filter(|&i| raw[i] > 0).map(|i| (i % gw, i / gw, f32::from(raw[i]))).collect::<Vec<_>>()
         })
         .collect();
+    // the same as byte offsets in the layer, for letters wholly inside it
+    let lit_at: Vec<Vec<(usize, f32)>> =
+        lit.iter().map(|l| l.iter().map(|&(dx, dy, a)| ((dy * width + dx) * 4, a)).collect()).collect();
     let draw_row = |r: usize, buf: &mut [u8]| {
         let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
         for half in 0..2 {
@@ -109,8 +112,15 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 if weight <= 0.0 {
                     continue;
                 }
-                let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / weight;
-                let col = scale([mix(0), mix(1), mix(2)], gain, lift);
+                // equal alphas (opaque video): (p a + q a) / 2a is exactly
+                // (p + q) / 2 in f32, all terms being small integers
+                let col = if p[3] == q[3] {
+                    let half = |k: usize| (f32::from(p[k]) + f32::from(q[k])) * 0.5;
+                    scale([half(0), half(1), half(2)], gain, lift)
+                } else {
+                    let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / weight;
+                    scale([mix(0), mix(1), mix(2)], gain, lift)
+                };
                 let cov = weight * (0.5 / 255.0);
                 // glyphs start on whole pixels inside their terminal cell
                 let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
@@ -118,8 +128,9 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 let (cw, ch) = (canvas.width, canvas.height);
                 let glyph = &glyphs[index];
                 if ox + glyph.width() as usize <= cw && oy + glyph.height() as usize <= ch {
-                    for &(dx, dy, a) in &lit[index] {
-                        let i = ((oy + dy) * cw + ox + dx) * 4;
+                    let base = (oy * cw + ox) * 4;
+                    for &(at, a) in &lit_at[index] {
+                        let i = base + at;
                         canvas.buf[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], (a * cov) as u8]);
                     }
                 } else {

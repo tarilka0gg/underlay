@@ -258,7 +258,7 @@ pub(crate) mod shm {
             // SAFETY: a fresh mapping of `len` bytes of our own new object,
             // used only within this call and unmapped before it returns.
             unsafe {
-                let ptr = mm::mmap(std::ptr::null_mut(), len, mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED, &fd, 0)?;
+                let ptr = mm::mmap(std::ptr::null_mut(), len, mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED | mm::MapFlags::POPULATE, &fd, 0)?;
                 fill(std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len));
                 mm::munmap(ptr, len)?;
             }
