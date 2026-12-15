@@ -22,6 +22,7 @@
 mod atlas;
 pub mod kitty;
 mod layers;
+mod pool;
 mod render;
 mod sample;
 mod style;
@@ -29,6 +30,6 @@ mod style;
 pub mod term;
 mod text;
 
-pub use render::{Cell, Frame, Options, render, render_samples};
+pub use render::{Cell, Frame, Options, layer_size, render, render_samples, render_samples_into};
 pub use sample::Samples;
 pub use style::Style;

@@ -106,6 +106,13 @@ pub fn resize(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     }
 }
 
+impl Drop for Samples {
+    fn drop(&mut self) {
+        crate::pool::give(&crate::pool::PIXELS, std::mem::take(&mut self.px));
+        crate::pool::give(&crate::pool::FLOATS, std::mem::take(&mut self.luma));
+    }
+}
+
 impl Samples {
     /// Sample points per cell, across and down.
     pub const PER_CELL: (usize, usize) = (PER_X, PER_Y);
@@ -146,8 +153,8 @@ impl Samples {
         let mut samples = Samples {
             width,
             height,
-            px: vec![[0; 4]; width * height],
-            luma: vec![0.0; width * height],
+            px: crate::pool::take(&crate::pool::PIXELS, width * height),
+            luma: crate::pool::take(&crate::pool::FLOATS, width * height),
         };
         let pw = picture.width() as usize;
         let across = pw.min(width.saturating_sub(left));
@@ -179,8 +186,8 @@ impl Samples {
         let mut samples = Samples {
             width: gw,
             height: gh,
-            px: vec![[0; 4]; gw * gh],
-            luma: vec![0.0; gw * gh],
+            px: crate::pool::take(&crate::pool::PIXELS, gw * gh),
+            luma: crate::pool::take(&crate::pool::FLOATS, gw * gh),
         };
         let (w, h) = (width as usize, height as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -234,8 +241,8 @@ impl Samples {
         let mut samples = Samples {
             width,
             height,
-            px: vec![[0; 4]; width * height],
-            luma: vec![0.0; width * height],
+            px: crate::pool::take(&crate::pool::PIXELS, width * height),
+            luma: crate::pool::take(&crate::pool::FLOATS, width * height),
         };
         if width == 0 || height == 0 {
             return samples;

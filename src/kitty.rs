@@ -34,6 +34,12 @@ impl Transfer {
 /// (12 MB at 2250x1320), held in RAM if the terminal never reads it.
 const KEEP: usize = 3;
 
+/// A picture's pixels: given, or drawn by the caller into the buffer.
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    Fill(&'a mut dyn FnMut(&mut [u8])),
+}
+
 /// One image slot: each [`Kitty::place`] replaces the previous picture of this id.
 pub struct Kitty {
     pub transfer: Transfer,
@@ -66,7 +72,38 @@ impl Kitty {
         rows: u16,
         under: bool,
     ) -> io::Result<()> {
-        let (w, h) = image.dimensions();
+        let at = (col, row, cols, rows, under);
+        self.send(out, image.dimensions(), at, Source::Bytes(image.as_raw()))
+    }
+
+    /// Like [`Kitty::place`] for a `size` picture that `fill` draws into a
+    /// zeroed RGBA buffer. With shared memory that buffer is the memory the
+    /// terminal reads: no picture of our own, no copy (see
+    /// [`crate::render_samples_into`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_with(
+        &mut self,
+        out: &mut Vec<u8>,
+        size: (u32, u32),
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+        under: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> io::Result<()> {
+        let mut fill = Some(fill);
+        let mut once = |buf: &mut [u8]| {
+            if let Some(f) = fill.take() {
+                f(buf);
+            }
+        };
+        self.send(out, size, (col, row, cols, rows, under), Source::Fill(&mut once))
+    }
+
+    fn send(&mut self, out: &mut Vec<u8>, (w, h): (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
+        let (col, row, cols, rows, under) = at;
+        let len = w as usize * h as usize * 4;
         let id = self.id;
         let z = if under { ",z=-1" } else { "" };
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
@@ -75,7 +112,10 @@ impl Kitty {
             Transfer::Shared => {
                 let name = format!("/underlay-{}-{}-{}", std::process::id(), id, self.counter);
                 self.counter = self.counter.wrapping_add(1);
-                shm::write(&name, image.as_raw())?;
+                match pixels {
+                    Source::Bytes(bytes) => shm::write(&name, bytes)?,
+                    Source::Fill(fill) => shm::fill(&name, len, fill)?,
+                }
                 write!(out, "\x1b_G{head},t=s;{}\x1b\\", STANDARD.encode(&name))?;
                 self.sent.push_back(name);
                 while self.sent.len() > KEEP {
@@ -84,11 +124,24 @@ impl Kitty {
                     }
                 }
             }
-            Transfer::Zlib => {
-                let packed = miniz_oxide::deflate::compress_to_vec_zlib(image.as_raw(), 1);
-                chunks(out, &format!("{head},o=z"), &STANDARD.encode(packed))?;
+            Transfer::Zlib | Transfer::Direct => {
+                let filled;
+                let raw = match pixels {
+                    Source::Bytes(bytes) => bytes,
+                    Source::Fill(fill) => {
+                        let mut buf = vec![0u8; len];
+                        fill(&mut buf);
+                        filled = buf;
+                        &filled[..]
+                    }
+                };
+                if self.transfer == Transfer::Zlib {
+                    let packed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 1);
+                    chunks(out, &format!("{head},o=z"), &STANDARD.encode(packed))?;
+                } else {
+                    chunks(out, &head, &STANDARD.encode(raw))?;
+                }
             }
-            Transfer::Direct => chunks(out, &head, &STANDARD.encode(image.as_raw()))?,
         }
         out.extend_from_slice(b"\x1b8");
         Ok(())
@@ -178,6 +231,40 @@ pub(crate) mod shm {
         written
     }
 
+    /// Create `name` with `len` zero bytes and let `fill` draw into it in place.
+    #[cfg(unix)]
+    pub fn fill(name: &str, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> io::Result<()> {
+        use rustix::{fs, mm, shm};
+        let fd = shm::open(
+            name,
+            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
+            fs::Mode::RUSR | fs::Mode::WUSR,
+        )?;
+        let done = (|| {
+            fs::ftruncate(&fd, len as u64)?;
+            if len == 0 {
+                return Ok(());
+            }
+            // SAFETY: a fresh mapping of `len` bytes of our own new object,
+            // used only within this call and unmapped before it returns.
+            unsafe {
+                let ptr = mm::mmap(std::ptr::null_mut(), len, mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED, &fd, 0)?;
+                fill(std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len));
+                mm::munmap(ptr, len)?;
+            }
+            Ok(())
+        })();
+        if done.is_err() {
+            unlink(name);
+        }
+        done
+    }
+
+    #[cfg(not(unix))]
+    pub fn fill(_name: &str, _len: usize, _fill: &mut dyn FnMut(&mut [u8])) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     #[cfg(unix)]
     pub fn unlink(name: &str) {
         let _ = rustix::shm::unlink(name);
@@ -245,5 +332,31 @@ mod tests {
         assert!(exists(names.last().unwrap()));
         drop(kitty);
         assert!(!exists(names.last().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn place_with_draws_straight_into_the_shared_memory() {
+        use std::io::Read;
+        let mut kitty = Kitty::new(Transfer::Shared, 11);
+        let mut out = Vec::new();
+        kitty
+            .place_with(&mut out, (4, 2), 0, 0, 2, 1, true, |buf| {
+                assert_eq!(buf.len(), 4 * 2 * 4);
+                assert!(buf.iter().all(|b| *b == 0), "starts transparent");
+                buf[5] = 42;
+            })
+            .unwrap();
+        let name = kitty.sent.back().unwrap().clone();
+        assert!(text(out).contains(&format!("s=4,v=2,i=11,p=11,c=2,r=1,q=2,C=1,z=-1,t=s;{}", STANDARD.encode(&name))));
+        let fd = rustix::shm::open(name.as_str(), rustix::shm::OFlags::RDONLY, rustix::fs::Mode::empty()).unwrap();
+        let mut bytes = Vec::new();
+        std::fs::File::from(fd).read_to_end(&mut bytes).unwrap();
+        assert_eq!((bytes.len(), bytes[5]), (32, 42));
+        // without shared memory the same drawing goes inline
+        let mut direct = Kitty::new(Transfer::Direct, 12);
+        let mut out = Vec::new();
+        direct.place_with(&mut out, (1, 1), 0, 0, 1, 1, false, |buf| buf.copy_from_slice(&[1, 2, 3, 4])).unwrap();
+        assert!(text(out).contains(&STANDARD.encode([1u8, 2, 3, 4])));
     }
 }

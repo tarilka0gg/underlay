@@ -6,20 +6,20 @@ use crate::sample::{self, Fit, PER_X, PER_Y, Samples};
 use crate::text::{BAYER, Cells};
 use image::RgbaImage;
 
-struct Canvas<'a> {
+/// RGBA pixels to draw a layer into: an image's own, or memory shared with
+/// the terminal.
+pub(crate) struct Canvas<'a> {
     width: usize,
     height: usize,
     buf: &'a mut [u8],
 }
 
 impl Canvas<'_> {
-    fn new(image: &mut RgbaImage) -> Canvas<'_> {
-        let (width, height) = (image.width() as usize, image.height() as usize);
-        Canvas {
-            width,
-            height,
-            buf: image.as_mut(),
-        }
+    /// `buf` holds `width` x `height` RGBA pixels, zeroed (transparent).
+    pub(crate) fn new(buf: &mut [u8], width: u32, height: u32) -> Canvas<'_> {
+        let (width, height) = (width as usize, height as usize);
+        assert!(buf.len() >= width * height * 4, "layer buffer too small");
+        Canvas { width, height, buf }
     }
 
     #[inline]
@@ -36,8 +36,7 @@ fn scale(c: [f32; 3], gain: f32, lift: f32) -> [u8; 3] {
 }
 
 /// One round dot per lit sample (2x4 per cell), ordered dither, colour times `gain`.
-pub fn braille(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32) {
-    let mut canvas = Canvas::new(image);
+pub(crate) fn braille(s: &Samples, mut canvas: Canvas, cell: (u32, u32), gain: f32) {
     let (slot_w, slot_h) = (cell.0 as f32 / PER_X as f32, cell.1 as f32 / PER_Y as f32);
     let radius = 0.36 * slot_w.min(slot_h);
     let rows = canvas.height.div_ceil(cell.1 as usize) * PER_Y;
@@ -68,16 +67,16 @@ pub fn braille(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32) 
 /// Half-size letters, 2x2 per cell, picked by brightness; colour `gain * c + lift`.
 /// Each row of cells is its own band of pixels, so big layers are drawn on
 /// several threads.
-pub fn mini(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32, lift: f32) {
+pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lift: f32) {
     let (gw, gh) = ((cell.0 / 2).max(1), (cell.1 / 2).max(1));
     let glyphs = atlas::glyphs(Atlas::Mini, gw, gh);
-    let width = image.width() as usize;
+    let (width, height) = (canvas.width, canvas.height);
     let band = width * cell.1 as usize * 4;
     if band == 0 {
         return;
     }
     // a small letter covers 1 x 2 samples; two letter rows per cell row
-    let cell_rows = (s.height / 4).min(image.height().div_ceil(cell.1) as usize);
+    let cell_rows = (s.height / 4).min(height.div_ceil(cell.1 as usize));
     let draw_row = |r: usize, buf: &mut [u8]| {
         let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
         for half in 0..2 {
@@ -126,7 +125,7 @@ pub fn mini(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32, lif
             }
         }
     };
-    let bands: Vec<&mut [u8]> = image.as_mut().chunks_mut(band).take(cell_rows).collect();
+    let bands: Vec<&mut [u8]> = canvas.buf[..width * height * 4].chunks_mut(band).take(cell_rows).collect();
     let threads = workers(width * cell.1 as usize * bands.len());
     if threads <= 1 {
         for (r, buf) in bands.into_iter().enumerate() {
@@ -157,10 +156,9 @@ fn workers(pixels: usize) -> usize {
 }
 
 /// One big dim letter per cell; colour `gain * c + 20`.
-pub fn letters(cells: &Cells, image: &mut RgbaImage, cell: (u32, u32), gain: f32) {
+pub(crate) fn letters(cells: &Cells, mut canvas: Canvas, cell: (u32, u32), gain: f32) {
     let glyphs = atlas::glyphs(Atlas::Letters, cell.0, cell.1);
     let n = Atlas::Letters.len();
-    let mut canvas = Canvas::new(image);
     let rows = canvas.height.div_ceil(cell.1 as usize).min(cells.rows);
     for r in 0..rows {
         for c in 0..cells.cols {
@@ -186,11 +184,10 @@ pub fn letters(cells: &Cells, image: &mut RgbaImage, cell: (u32, u32), gain: f32
 }
 
 /// The picture itself, fitted into the full cell area (`full` pixels) and cut to the canvas.
-pub fn picture(source: &RgbaImage, image: &mut RgbaImage, full: (u32, u32)) {
+pub(crate) fn picture(source: &RgbaImage, mut canvas: Canvas, full: (u32, u32)) {
     let fit = Fit::contain(source.dimensions(), (full.0 as f32, full.1 as f32));
     let scaled = sample::resize(source, fit.width.round() as u32, fit.height.round() as u32);
     let (ox, oy) = (fit.x.round() as usize, fit.y.round() as usize);
-    let mut canvas = Canvas::new(image);
     for (x, y, p) in scaled.enumerate_pixels() {
         if p[3] > 0 {
             canvas.set(ox + x as usize, oy + y as usize, [p[0], p[1], p[2]], p[3]);

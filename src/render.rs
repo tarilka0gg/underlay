@@ -78,7 +78,7 @@ pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
         usize::from(options.rows),
         cell,
     );
-    draw(&samples, Some(picture), style, options)
+    draw(&samples, Some(picture), style, options, None)
 }
 
 /// Draw samples you made yourself ([`Samples::from_fn`]) in `style`. The grid size
@@ -92,14 +92,13 @@ pub fn render_samples(samples: &Samples, style: Style, options: &Options) -> Fra
     };
     if style == Style::Image {
         let picture = samples.to_image();
-        return draw(samples, Some(&picture), style, &options);
+        return draw(samples, Some(&picture), style, &options, None);
     }
-    draw(samples, None, style, &options)
+    draw(samples, None, style, &options, None)
 }
 
-fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &Options) -> Frame {
+fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &Options, mut into: Option<&mut [u8]>) -> Frame {
     let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
-    let cell = (options.cell.0.max(1), options.cell.1.max(1));
     // per-cell means: only styles with text (or the letters layer) read them
     let cells = (!matches!(style, Style::Mini | Style::Image)).then(|| Cells::new(samples));
     let cells = || cells.as_ref().expect("styles with text have cells");
@@ -116,50 +115,95 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
         Style::Mini | Style::Image => vec![Cell::BLANK; cols * rows],
     };
     let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
-    let layer = (style.has_layer() && cols > 0 && layer_rows > 0).then(|| {
-        // shrink the layer's cells when the whole layer would be too big
-        let (mut cw, mut ch) = (u32::from(cell.0), u32::from(cell.1));
-        let area =
-            |cw: u32, ch: u32| cols as u64 * u64::from(cw) * u64::from(layer_rows) * u64::from(ch);
-        while area(cw, ch) > u64::from(options.max_layer_pixels) && cw > 2 && ch > 4 {
-            cw = cw * 3 / 4;
-            ch = ch * 3 / 4;
-        }
-        if let (Style::Image, Some(picture)) = (style, picture) {
-            // no finer than the picture itself: the terminal scales it up for free
-            let fit = crate::sample::Fit::contain(
-                picture.dimensions(),
-                (cols as f32 * cw as f32, rows as f32 * ch as f32),
-            );
-            let shrink = (picture.width() as f32 / fit.width.max(1.0)).min(1.0);
-            if shrink < 1.0 {
-                cw = ((cw as f32 * shrink).round() as u32).max(1);
-                ch = ((ch as f32 * shrink).round() as u32).max(1);
-            }
-        }
-        let mut image = RgbaImage::new(cols as u32 * cw, u32::from(layer_rows) * ch);
-        let c = (cw, ch);
+    let picture_size = picture.map(RgbaImage::dimensions);
+    let layer = layer_cell(style, picture_size, options).map(|c| {
+        let (iw, ih) = (cols as u32 * c.0, u32::from(layer_rows) * c.1);
+        // the caller's buffer, or one of our own that becomes the frame's layer
+        let mut own = into.is_none().then(|| crate::pool::take(&crate::pool::BYTES, iw as usize * ih as usize * 4));
+        let target = match (&mut into, &mut own) {
+            (Some(given), _) => &mut **given,
+            (None, Some(own)) => &mut own[..],
+            (None, None) => unreachable!("one of the two is there"),
+        };
+        let canvas = layers::Canvas::new(target, iw, ih);
+        let full = (cols as u32 * c.0, rows as u32 * c.1);
         match style {
-            Style::OverBraille => layers::braille(samples, &mut image, c, 0.6),
-            Style::EdgeBraille => layers::braille(samples, &mut image, c, 0.9),
-            Style::OverMini => layers::mini(samples, &mut image, c, 1.3, 30.0),
-            Style::EdgeMini => layers::mini(samples, &mut image, c, 1.2, 20.0),
-            Style::Mini => layers::mini(samples, &mut image, c, 1.4, 30.0),
-            Style::BrailleLetters => layers::letters(cells(), &mut image, c, 0.55),
+            Style::OverBraille => layers::braille(samples, canvas, c, 0.6),
+            Style::EdgeBraille => layers::braille(samples, canvas, c, 0.9),
+            Style::OverMini => layers::mini(samples, canvas, c, 1.3, 30.0),
+            Style::EdgeMini => layers::mini(samples, canvas, c, 1.2, 20.0),
+            Style::Mini => layers::mini(samples, canvas, c, 1.4, 30.0),
+            Style::BrailleLetters => layers::letters(cells(), canvas, c, 0.55),
             Style::Image => {
                 let picture = picture.expect("the image style always has a picture");
-                layers::picture(picture, &mut image, (cols as u32 * cw, rows as u32 * ch))
+                layers::picture(picture, canvas, full)
             }
             _ => unreachable!("text-only style"),
         }
-        image
+        own.map(|own| RgbaImage::from_raw(iw, ih, own).expect("buffer of the image's size"))
     });
     Frame {
         cols: options.cols,
         rows: options.rows,
         cells: text,
-        layer,
+        layer: layer.flatten(),
         layer_rows,
+    }
+}
+
+/// Pixels of one layer cell for `style`, or None when it has no layer.
+fn layer_cell(style: Style, picture: Option<(u32, u32)>, options: &Options) -> Option<(u32, u32)> {
+    let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
+    let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
+    if !style.has_layer() || cols == 0 || layer_rows == 0 {
+        return None;
+    }
+    let cell = (options.cell.0.max(1), options.cell.1.max(1));
+    // shrink the layer's cells when the whole layer would be too big
+    let (mut cw, mut ch) = (u32::from(cell.0), u32::from(cell.1));
+    let area = |cw: u32, ch: u32| cols as u64 * u64::from(cw) * u64::from(layer_rows) * u64::from(ch);
+    while area(cw, ch) > u64::from(options.max_layer_pixels) && cw > 2 && ch > 4 {
+        cw = cw * 3 / 4;
+        ch = ch * 3 / 4;
+    }
+    if let (Style::Image, Some(picture)) = (style, picture) {
+        // no finer than the picture itself: the terminal scales it up for free
+        let fit = crate::sample::Fit::contain(picture, (cols as f32 * cw as f32, rows as f32 * ch as f32));
+        let shrink = (picture.0 as f32 / fit.width.max(1.0)).min(1.0);
+        if shrink < 1.0 {
+            cw = ((cw as f32 * shrink).round() as u32).max(1);
+            ch = ((ch as f32 * shrink).round() as u32).max(1);
+        }
+    }
+    Some((cw, ch))
+}
+
+/// The layer [`render_samples`] would draw: width and height in pixels, or
+/// None for styles without one. Give [`render_samples_into`] that many RGBA
+/// pixels.
+pub fn layer_size(samples: &Samples, style: Style, options: &Options) -> Option<(u32, u32)> {
+    let options = Options { cols: samples.cols() as u16, rows: samples.rows() as u16, ..*options };
+    let picture = (style == Style::Image).then_some((samples.width as u32, samples.height as u32));
+    let (cw, ch) = layer_cell(style, picture, &options)?;
+    let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
+    Some((u32::from(options.cols) * cw, u32::from(layer_rows) * ch))
+}
+
+/// Like [`render_samples`], drawing the layer into `layer` (zeroed RGBA, at
+/// least [`layer_size`]'s pixels) instead of a new image: memory shared
+/// with the terminal, say ([`crate::kitty::Kitty::place_with`]), so a frame
+/// is neither allocated nor copied. The returned frame has no `layer`.
+pub fn render_samples_into(samples: &Samples, style: Style, options: &Options, layer: &mut [u8]) -> Frame {
+    let options = Options { cols: samples.cols() as u16, rows: samples.rows() as u16, ..*options };
+    let picture = (style == Style::Image).then(|| samples.to_image());
+    draw(samples, picture.as_ref(), style, &options, Some(layer))
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        if let Some(layer) = self.layer.take() {
+            crate::pool::give(&crate::pool::BYTES, layer.into_raw());
+        }
     }
 }
 
@@ -319,5 +363,23 @@ mod tests {
                 assert!(layer.pixels().any(|p| p[3] > 0), "{style:?}");
             }
         }
+    }
+
+    #[test]
+    fn drawing_into_a_given_buffer_matches_the_own_layer() {
+        let samples = Samples::new(&picture(), 40, 10, (10, 20));
+        let options = Options::new(40, 10, (10, 20));
+        for style in [Style::Mini, Style::EdgeMini, Style::OverBraille, Style::BrailleLetters] {
+            let own = render_samples(&samples, style, &options);
+            let (w, h) = layer_size(&samples, style, &options).expect("a layer style");
+            let mut buf = vec![0u8; w as usize * h as usize * 4];
+            let into = render_samples_into(&samples, style, &options, &mut buf);
+            let layer = own.layer.as_ref().expect("a layer");
+            assert_eq!(layer.dimensions(), (w, h), "{style:?}");
+            assert_eq!(layer.as_raw(), &buf, "{style:?}");
+            assert!(into.layer.is_none());
+            assert_eq!((into.cells.len(), into.layer_rows), (own.cells.len(), own.layer_rows));
+        }
+        assert_eq!(layer_size(&samples, Style::Ascii, &options), None);
     }
 }
