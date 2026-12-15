@@ -80,6 +80,23 @@ impl YuvTables {
         }
     }
 
+    /// The chroma terms of (u, v) for red, green and blue: shared by the two
+    /// pixels of a 4:2:0 pair.
+    #[inline]
+    fn chroma(&self, u: u8, v: u8) -> [i32; 3] {
+        let (u, v) = (usize::from(u), usize::from(v));
+        [self.rv[v], self.gu[u] + self.gv[v], self.bu[u]]
+    }
+
+    /// One pixel from its luma and its pair's [`YuvTables::chroma`].
+    #[inline]
+    fn with_chroma(&self, y: u8, c: [i32; 3]) -> [u8; 3] {
+        let l = self.y[usize::from(y)];
+        let clamp = |v: i32| (v >> 16).clamp(0, 255) as u8;
+        [clamp(l + c[0]), clamp(l + c[1]), clamp(l + c[2])]
+    }
+
+    #[cfg(test)]
     #[inline]
     fn rgb(&self, y: u8, u: u8, v: u8) -> [u8; 3] {
         let l = self.y[usize::from(y)];
@@ -206,12 +223,23 @@ impl Samples {
             let at = (top + y) * gw + left;
             let px = &mut samples.px[at..at + across];
             let lum = &mut samples.luma[at..at + across];
-            for x in 0..across {
-                let p = t.rgb(ys[x], us[x / 2], vs[x / 2]);
-                px[x] = [p[0], p[1], p[2], 255];
+            let put = |px: &mut [u8; 4], lum: &mut f32, p: [u8; 3]| {
+                *px = [p[0], p[1], p[2], 255];
                 // `luma` with integer weights: one multiply in float
                 let l = 2126 * u32::from(p[0]) + 7152 * u32::from(p[1]) + 722 * u32::from(p[2]);
-                lum[x] = l as f32 * (1.0 / (10_000.0 * 255.0));
+                *lum = l as f32 * (1.0 / (10_000.0 * 255.0));
+            };
+            // pixels in pairs: one chroma lookup for both
+            let pairs = ys.chunks_exact(2).zip(px.chunks_exact_mut(2)).zip(lum.chunks_exact_mut(2)).zip(us.iter().zip(vs));
+            for (((y2, p2), l2), (&u, &v)) in pairs {
+                let c = t.chroma(u, v);
+                put(&mut p2[0], &mut l2[0], t.with_chroma(y2[0], c));
+                put(&mut p2[1], &mut l2[1], t.with_chroma(y2[1], c));
+            }
+            if across % 2 == 1 {
+                let x = across - 1;
+                let c = t.chroma(us[x / 2], vs[x / 2]);
+                put(&mut px[x], &mut lum[x], t.with_chroma(ys[x], c));
             }
         }
         samples
@@ -348,5 +376,28 @@ mod tests {
             "200 px / 5 px per sample = 40 samples across"
         );
         assert!((s.luma[20 * 80 + 40] - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn from_yuv420_in_pairs_matches_pixel_by_pixel() {
+        let (w, h) = (7usize, 5usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mut seed = 12345u32;
+        let planes: Vec<u8> = (0..w * h + 2 * cw * ch)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16) as u8
+            })
+            .collect();
+        let s = Samples::from_yuv420(&planes, w as u32, h as u32, 4, 2, 0, 0);
+        let t = YuvTables::new();
+        let (yp, rest) = planes.split_at(w * h);
+        let (up, vp) = rest.split_at(cw * ch);
+        for y in 0..h {
+            for x in 0..w {
+                let p = t.rgb(yp[y * w + x], up[(y / 2) * cw + x / 2], vp[(y / 2) * cw + x / 2]);
+                assert_eq!(s.px[y * s.width + x], [p[0], p[1], p[2], 255], "pixel {x},{y}");
+            }
+        }
     }
 }
