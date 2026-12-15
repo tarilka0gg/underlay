@@ -166,14 +166,6 @@ fn layer_cell(style: Style, picture: Option<(u32, u32)>, options: &Options) -> O
         cw = cw * 3 / 4;
         ch = ch * 3 / 4;
     }
-    // small letters drawn as even blocks are one colour each: one pixel per
-    // letter, and the terminal scales the layer up (a full-screen fine
-    // layer 2250x1320 -> 1500x330: less to draw, keep and send)
-    if matches!(style, Style::Mini | Style::OverMini | Style::EdgeMini)
-        && crate::atlas::mini_is_block((cw / 2).max(1), (ch / 2).max(1))
-    {
-        return Some((2, 2));
-    }
     if let (Style::Image, Some(picture)) = (style, picture) {
         // no finer than the picture itself: the terminal scales it up for free
         let fit = crate::sample::Fit::contain(picture, (cols as f32 * cw as f32, rows as f32 * ch as f32));
