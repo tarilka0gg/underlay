@@ -66,42 +66,83 @@ pub fn braille(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32) 
 }
 
 /// Half-size letters, 2x2 per cell, picked by brightness; colour `gain * c + lift`.
+/// Each row of cells is its own band of pixels, so big layers are drawn on
+/// several threads.
 pub fn mini(s: &Samples, image: &mut RgbaImage, cell: (u32, u32), gain: f32, lift: f32) {
     let (gw, gh) = ((cell.0 / 2).max(1), (cell.1 / 2).max(1));
     let glyphs = atlas::glyphs(Atlas::Mini, gw, gh);
-    let mut canvas = Canvas::new(image);
-    // a small letter covers 1 x 2 samples
-    let (across, down) = (
-        s.width,
-        canvas.height.div_ceil(gh as usize).min(s.height / 2),
-    );
-    for y in 0..down {
-        for x in 0..across {
-            let (c, cov) = s.mean(x, y * 2, 1, 2);
-            if cov <= 0.0 {
-                continue;
-            }
-            let level = luma(c) * cov;
-            let index = ((level * atlas::MINI_CHARS as f32) as usize).min(atlas::MINI_CHARS - 1);
-            if index == 0 {
-                continue;
-            }
-            let col = scale(c, gain, lift);
-            // glyphs start on whole pixels inside their terminal cell
-            let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
-            let oy = (y / 2) * cell.1 as usize + (y % 2) * gh as usize;
-            for (gx, gy, a) in glyphs[index].enumerate_pixels() {
-                if a[0] > 0 {
-                    canvas.set(
-                        ox + gx as usize,
-                        oy + gy as usize,
-                        col,
-                        (f32::from(a[0]) * cov) as u8,
-                    );
+    let width = image.width() as usize;
+    let band = width * cell.1 as usize * 4;
+    if band == 0 {
+        return;
+    }
+    // a small letter covers 1 x 2 samples; two letter rows per cell row
+    let cell_rows = (s.height / 4).min(image.height().div_ceil(cell.1) as usize);
+    let draw_row = |r: usize, buf: &mut [u8]| {
+        let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
+        for half in 0..2 {
+            let y = r * 2 + half;
+            for x in 0..s.width {
+                let (c, cov) = s.mean(x, y * 2, 1, 2);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let level = luma(c) * cov;
+                let index = ((level * atlas::MINI_CHARS as f32) as usize).min(atlas::MINI_CHARS - 1);
+                if index == 0 {
+                    continue;
+                }
+                let col = scale(c, gain, lift);
+                // glyphs start on whole pixels inside their terminal cell
+                let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
+                let oy = half * gh as usize;
+                let glyph = &glyphs[index];
+                let gw = glyph.width() as usize;
+                let span = gw.min(canvas.width.saturating_sub(ox));
+                for (gy, alphas) in glyph.as_raw().chunks_exact(gw).enumerate() {
+                    let py = oy + gy;
+                    if py >= canvas.height {
+                        break;
+                    }
+                    let start = (py * canvas.width + ox) * 4;
+                    let row = &mut canvas.buf[start..start + span * 4];
+                    for (px, &a) in row.chunks_exact_mut(4).zip(alphas) {
+                        if a > 0 {
+                            px.copy_from_slice(&[col[0], col[1], col[2], (f32::from(a) * cov) as u8]);
+                        }
+                    }
                 }
             }
         }
+    };
+    let bands: Vec<&mut [u8]> = image.as_mut().chunks_mut(band).take(cell_rows).collect();
+    let threads = workers(width * cell.1 as usize * bands.len());
+    if threads <= 1 {
+        for (r, buf) in bands.into_iter().enumerate() {
+            draw_row(r, buf);
+        }
+        return;
     }
+    let per = bands.len().div_ceil(threads);
+    let mut bands = bands.into_iter().enumerate().collect::<Vec<_>>();
+    std::thread::scope(|scope| {
+        while !bands.is_empty() {
+            let rest = bands.split_off(per.min(bands.len()));
+            let mine = std::mem::replace(&mut bands, rest);
+            let draw_row = &draw_row;
+            scope.spawn(move || {
+                for (r, buf) in mine {
+                    draw_row(r, buf);
+                }
+            });
+        }
+    });
+}
+
+/// Threads worth using for a layer of `pixels`: one per ~250k pixels, at most 8.
+fn workers(pixels: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (pixels / 250_000).clamp(1, cores.min(16))
 }
 
 /// One big dim letter per cell; colour `gain * c + 20`.

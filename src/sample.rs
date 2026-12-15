@@ -96,6 +96,43 @@ impl Samples {
         samples
     }
 
+    /// Samples for a `cols` x `rows` grid with `picture` placed as it is, one
+    /// pixel per sample, its top-left corner at sample (`left`, `top`); the
+    /// rest stays empty. For video decoded straight at the grid's size: no
+    /// resizing, much faster than [`Samples::from_fn`] for big grids.
+    pub fn from_rgba(picture: &RgbaImage, cols: usize, rows: usize, left: usize, top: usize) -> Samples {
+        let (width, height) = (cols * PER_X, rows * PER_Y);
+        let mut samples = Samples {
+            width,
+            height,
+            rgb: vec![[0.0; 3]; width * height],
+            alpha: vec![0.0; width * height],
+            luma: vec![0.0; width * height],
+        };
+        let pw = picture.width() as usize;
+        let across = pw.min(width.saturating_sub(left));
+        let down = (picture.height() as usize).min(height.saturating_sub(top));
+        if across == 0 {
+            return samples;
+        }
+        let raw = picture.as_raw();
+        for y in 0..down {
+            let src = &raw[y * pw * 4..(y * pw + across) * 4];
+            let at = (top + y) * width + left;
+            let rgb = &mut samples.rgb[at..at + across];
+            let alpha = &mut samples.alpha[at..at + across];
+            let lum = &mut samples.luma[at..at + across];
+            for (i, p) in src.chunks_exact(4).enumerate() {
+                let c = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
+                let a = f32::from(p[3]) * (1.0 / 255.0);
+                rgb[i] = c;
+                alpha[i] = a;
+                lum[i] = luma(c) * a;
+            }
+        }
+        samples
+    }
+
     /// Cells across.
     pub fn cols(&self) -> usize {
         self.width / PER_X
@@ -179,6 +216,20 @@ impl Samples {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_rgba_places_the_picture_as_it_is() {
+        let picture = RgbaImage::from_pixel(6, 4, image::Rgba([255, 0, 0, 255]));
+        // 5x2 cells: a 10x8 grid, the 6x4 picture at (2, 5): its last row is cut
+        let s = Samples::from_rgba(&picture, 5, 2, 2, 5);
+        assert_eq!((s.width, s.height), (10, 8));
+        assert_eq!(s.at(2, 4).1, 0.0);
+        assert_eq!(s.at(1, 5).1, 0.0);
+        assert_eq!(s.at(2, 5), ([255.0, 0.0, 0.0], 1.0));
+        assert_eq!(s.at(7, 7), ([255.0, 0.0, 0.0], 1.0));
+        assert_eq!(s.at(8, 7).1, 0.0);
+        assert_eq!(s.alpha.iter().filter(|a| **a > 0.0).count(), 6 * 3);
+    }
 
     #[test]
     fn a_square_picture_is_centred_with_transparent_margins() {
