@@ -57,7 +57,7 @@ pub fn glyphs(atlas: Atlas, width: u32, height: u32) -> Glyphs {
             .map(|i| {
                 let glyph = imageops::crop_imm(&sheet, i * cell, top, cell, rows).to_image();
                 let small = imageops::resize(&glyph, width, height, FilterType::Triangle);
-                if atlas == Atlas::Mini && (width < 3 || height < 6) {
+                if atlas == Atlas::Mini && mini_is_block(width, height) {
                     // too small to read as a letter: an even block of the
                     // same ink, which keeps the brightness without stripes
                     let mean = small.pixels().map(|p| u32::from(p[0])).sum::<u32>() / (width * height);
@@ -73,6 +73,11 @@ pub fn glyphs(atlas: Atlas, width: u32, height: u32) -> Glyphs {
     }
     cache.insert((atlas, width, height), Arc::clone(&glyphs));
     glyphs
+}
+
+/// Small letters this size are drawn as even blocks: too small to read.
+pub fn mini_is_block(width: u32, height: u32) -> bool {
+    width < 3 || height < 6
 }
 
 /// First row and number of rows that hold any ink.
