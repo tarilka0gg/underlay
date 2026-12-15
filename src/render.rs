@@ -100,17 +100,19 @@ pub fn render_samples(samples: &Samples, style: Style, options: &Options) -> Fra
 fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &Options) -> Frame {
     let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
     let cell = (options.cell.0.max(1), options.cell.1.max(1));
-    let cells = Cells::new(samples);
+    // per-cell means: only styles with text (or the letters layer) read them
+    let cells = (!matches!(style, Style::Mini | Style::Image)).then(|| Cells::new(samples));
+    let cells = || cells.as_ref().expect("styles with text have cells");
     let text = match style {
-        Style::Ascii => cells.ascii(),
-        Style::Edge => cells.edges(true),
-        Style::Braille => cells.braille(255.0),
-        Style::Hybrid => cells.hybrid(),
-        Style::Half => cells.half(),
-        Style::Mix => cells.mix(),
-        Style::OverBraille | Style::OverMini => cells.letters(),
-        Style::EdgeBraille | Style::EdgeMini => cells.edges(false),
-        Style::BrailleLetters => cells.braille(255.0),
+        Style::Ascii => cells().ascii(),
+        Style::Edge => cells().edges(true),
+        Style::Braille => cells().braille(255.0),
+        Style::Hybrid => cells().hybrid(),
+        Style::Half => cells().half(),
+        Style::Mix => cells().mix(),
+        Style::OverBraille | Style::OverMini => cells().letters(),
+        Style::EdgeBraille | Style::EdgeMini => cells().edges(false),
+        Style::BrailleLetters => cells().braille(255.0),
         Style::Mini | Style::Image => vec![Cell::BLANK; cols * rows],
     };
     let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
@@ -143,7 +145,7 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
             Style::OverMini => layers::mini(samples, &mut image, c, 1.3, 30.0),
             Style::EdgeMini => layers::mini(samples, &mut image, c, 1.2, 20.0),
             Style::Mini => layers::mini(samples, &mut image, c, 1.4, 30.0),
-            Style::BrailleLetters => layers::letters(&cells, &mut image, c, 0.55),
+            Style::BrailleLetters => layers::letters(cells(), &mut image, c, 0.55),
             Style::Image => {
                 let picture = picture.expect("the image style always has a picture");
                 layers::picture(picture, &mut image, (cols as u32 * cw, rows as u32 * ch))
