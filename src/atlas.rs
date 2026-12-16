@@ -51,7 +51,17 @@ pub fn glyphs(atlas: Atlas, width: u32, height: u32) -> Glyphs {
             .map(|i| {
                 let glyph =
                     imageops::crop_imm(&sheet, i * cell, 0, cell, sheet.height()).to_image();
-                imageops::resize(&glyph, width, height, FilterType::Triangle)
+                let mut small = imageops::resize(&glyph, width, height, FilterType::Triangle);
+                // shrinking averages the ink: a 2x5 px letter peaks at less
+                // than half strength and its colour shows dim. Stretch each
+                // letter back to full strength at its strongest pixel.
+                let peak = small.pixels().map(|p| p[0]).max().unwrap_or(0);
+                if peak > 0 && peak < 255 {
+                    for p in small.pixels_mut() {
+                        p[0] = (u32::from(p[0]) * 255 / u32::from(peak)) as u8;
+                    }
+                }
+                small
             })
             .collect(),
     );
