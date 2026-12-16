@@ -31,7 +31,7 @@ impl Atlas {
     }
 }
 
-type Glyphs = Arc<Vec<GrayImage>>;
+pub(crate) type Glyphs = Arc<Vec<GrayImage>>;
 type Cache = HashMap<(Atlas, u32, u32), Glyphs>;
 static SCALED: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 

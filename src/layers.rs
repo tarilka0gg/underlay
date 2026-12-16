@@ -65,11 +65,23 @@ pub(crate) fn braille(s: &Samples, mut canvas: Canvas, cell: (u32, u32), gain: f
 }
 
 /// Half-size letters, 2x2 per cell, picked by brightness; colour `gain * c + lift`.
+/// An odd cell's spare column goes to the right letter and its spare row to
+/// the lower one, so the letters cover the whole cell at every cell size.
 /// Each row of cells is its own band of pixels, so big layers are drawn on
 /// several threads.
 pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lift: f32) {
     let (gw, gh) = ((cell.0 / 2).max(1), (cell.1 / 2).max(1));
-    let glyphs = atlas::glyphs(Atlas::Mini, gw, gh);
+    // [lower][right]: the left/upper letter is the half cell rounded down,
+    // the other one takes what is left
+    let sizes = |lower: usize, right: usize| {
+        let w = if right == 1 { (cell.0 - gw).max(1) } else { gw };
+        let h = if lower == 1 { (cell.1 - gh).max(1) } else { gh };
+        (w, h)
+    };
+    let sets: [[atlas::Glyphs; 2]; 2] = [0, 1].map(|lower| [0, 1].map(|right| {
+        let (w, h) = sizes(lower, right);
+        atlas::glyphs(Atlas::Mini, w, h)
+    }));
     let (width, height) = (canvas.width, canvas.height);
     let band = width * cell.1 as usize * 4;
     if band == 0 {
@@ -78,17 +90,24 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     // a small letter covers 1 x 2 samples; two letter rows per cell row
     let cell_rows = (s.height / 4).min(height.div_ceil(cell.1 as usize));
     // each letter's lit pixels: (x, y, alpha), so drawing skips the blanks
-    let lit: Vec<Vec<(usize, usize, f32)>> = glyphs
-        .iter()
-        .map(|g| {
-            let gw = g.width() as usize;
-            let raw = g.as_raw();
-            (0..raw.len()).filter(|&i| raw[i] > 0).map(|i| (i % gw, i / gw, f32::from(raw[i]))).collect::<Vec<_>>()
+    type Lit = Vec<Vec<(usize, usize, f32)>>;
+    let lit: [[Lit; 2]; 2] = sets.each_ref().map(|row| {
+        row.each_ref().map(|glyphs| {
+            glyphs
+                .iter()
+                .map(|g| {
+                    let gw = g.width() as usize;
+                    let raw = g.as_raw();
+                    (0..raw.len()).filter(|&i| raw[i] > 0).map(|i| (i % gw, i / gw, f32::from(raw[i]))).collect::<Vec<_>>()
+                })
+                .collect()
         })
-        .collect();
+    });
     // the same as byte offsets in the layer, for letters wholly inside it
-    let lit_at: Vec<Vec<(usize, f32)>> =
-        lit.iter().map(|l| l.iter().map(|&(dx, dy, a)| ((dy * width + dx) * 4, a)).collect()).collect();
+    let lit_at: [[Vec<Vec<(usize, f32)>>; 2]; 2] = lit.each_ref().map(|row| {
+        row.each_ref()
+            .map(|set| set.iter().map(|l| l.iter().map(|&(dx, dy, a)| ((dy * width + dx) * 4, a)).collect()).collect())
+    });
     let draw_row = |r: usize, buf: &mut [u8]| {
         let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
         for half in 0..2 {
@@ -126,16 +145,17 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
                 let oy = half * gh as usize;
                 let (cw, ch) = (canvas.width, canvas.height);
-                let glyph = &glyphs[index];
+                let right = x % 2;
+                let glyph = &sets[half][right][index];
                 if ox + glyph.width() as usize <= cw && oy + glyph.height() as usize <= ch {
                     let base = (oy * cw + ox) * 4;
-                    for &(at, a) in &lit_at[index] {
+                    for &(at, a) in &lit_at[half][right][index] {
                         let i = base + at;
                         canvas.buf[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], (a * cov) as u8]);
                     }
                 } else {
                     // a letter cut by the layer's edge
-                    for &(dx, dy, a) in &lit[index] {
+                    for &(dx, dy, a) in &lit[half][right][index] {
                         let (px, py) = (ox + dx, oy + dy);
                         if px < cw && py < ch {
                             let i = (py * cw + px) * 4;
