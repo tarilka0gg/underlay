@@ -46,6 +46,7 @@ pub struct Kitty {
     id: u32,
     sent: VecDeque<String>,
     counter: u32,
+    replies: bool,
 }
 
 impl Kitty {
@@ -55,7 +56,15 @@ impl Kitty {
             id: id.max(1),
             sent: VecDeque::new(),
             counter: 0,
+            replies: false,
         }
+    }
+
+    /// Ask the terminal to answer each picture (`ESC _G i=<id>;OK ESC \`, or
+    /// its error). A caller that counts the answers can hold back new
+    /// pictures while the terminal is still busy with earlier ones.
+    pub fn ask_replies(&mut self, on: bool) {
+        self.replies = on;
     }
 
     /// Append the escapes that show `image` over `cols` x `rows` cells with its
@@ -117,7 +126,8 @@ impl Kitty {
         let id = self.id;
         let z = if under { ",z=-1" } else { "" };
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
-        let head = format!("a=T,f=32,s={w},v={h},i={id},p={id},c={cols},r={rows},q=2,C=1{z}");
+        let q = if self.replies { 0 } else { 2 };
+        let head = format!("a=T,f=32,s={w},v={h},i={id},p={id},c={cols},r={rows},q={q},C=1{z}");
         match self.transfer {
             Transfer::Shared => {
                 let name = format!("/underlay-{}-{}-{}", std::process::id(), id, self.counter);
@@ -321,6 +331,16 @@ mod tests {
         let s = text(out);
         assert!(s.contains(",C=1,o=z,m="), "{}", &s[..80]);
         assert!(!s.contains("z=-1"));
+    }
+
+    #[test]
+    fn asked_replies_turn_quiet_mode_off() {
+        let image = RgbaImage::new(2, 2);
+        let mut kitty = Kitty::new(Transfer::Direct, 5);
+        kitty.ask_replies(true);
+        let mut out = Vec::new();
+        kitty.place(&mut out, &image, 0, 0, 1, 1, true).unwrap();
+        assert!(text(out).contains(",i=5,p=5,c=1,r=1,q=0,C=1,"));
     }
 
     #[cfg(unix)]
