@@ -104,7 +104,8 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         })
     });
     // the same as byte offsets in the layer, for letters wholly inside it
-    let lit_at: [[Vec<Vec<(usize, f32)>>; 2]; 2] = lit.each_ref().map(|row| {
+    type LitAt = Vec<Vec<(usize, f32)>>;
+    let lit_at: [[LitAt; 2]; 2] = lit.each_ref().map(|row| {
         row.each_ref()
             .map(|set| set.iter().map(|l| l.iter().map(|&(dx, dy, a)| ((dy * width + dx) * 4, a)).collect()).collect())
     });
