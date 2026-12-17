@@ -25,6 +25,7 @@ pub mod kitty;
 mod layers;
 mod pool;
 mod render;
+mod resize;
 mod sample;
 mod style;
 #[cfg(unix)]
@@ -33,5 +34,6 @@ mod text;
 mod workers;
 
 pub use render::{Cell, Frame, Options, layer_size, layer_size_for, render, render_samples, render_samples_into, render_samples_over, render_yuv420_layer};
+pub use resize::{i420_len, resize_yuv420};
 pub use sample::Samples;
 pub use style::Style;
