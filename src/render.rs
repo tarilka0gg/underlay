@@ -44,6 +44,10 @@ pub struct Options {
     /// Upper bound for the layer in pixels; above it the layer is drawn with smaller
     /// cells and the terminal scales it up.
     pub max_layer_pixels: u32,
+    /// Draw the layer as premultiplied BGRA (0xAARRGGBB, little-endian), the
+    /// pixels X composites, instead of RGBA: for a terminal that takes it as is
+    /// ([`crate::kitty::PREMULTIPLIED`]), so it converts nothing.
+    pub premultiplied: bool,
 }
 
 impl Options {
@@ -54,6 +58,7 @@ impl Options {
             cell,
             layer_rows: None,
             max_layer_pixels: 8_000_000,
+            premultiplied: false,
         }
     }
 }
@@ -139,6 +144,9 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
                 layers::picture(picture, canvas, full)
             }
             _ => unreachable!("text-only style"),
+        }
+        if options.premultiplied {
+            layers::premultiply(&mut target[..iw as usize * ih as usize * 4]);
         }
         own.map(|own| RgbaImage::from_raw(iw, ih, own).expect("buffer of the image's size"))
     });

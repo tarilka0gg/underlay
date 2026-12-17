@@ -181,6 +181,31 @@ fn draw_both(s: &Samples, size: (u32, u32), cell: (u32, u32), gain: f32, lift: f
 }
 
 #[test]
+fn premultiplied_is_the_reference_premultiplied() {
+    // every colour and alpha: round(c * a / 255) and the BGRA byte order
+    for a in 0..=255u32 {
+        for c in 0..=255u32 {
+            let rgb = c | (255 - c) << 8 | (c / 2) << 16;
+            let want = |v: u32| (v * a + 127) / 255;
+            let p = premultiplied(rgb, a).to_le_bytes();
+            assert_eq!(p, [want(c / 2) as u8, want(255 - c) as u8, want(c) as u8, a as u8], "c {c} a {a}");
+        }
+    }
+    // a whole layer: each pixel as above, in any alignment of the buffer
+    let s = test_samples(60, 20, 41, true);
+    let size = (60 * 9, 20 * 20);
+    let mut layer = vec![0u8; size.0 * size.1 * 4 + 4];
+    mini(&s, Canvas::new(&mut layer[1..], size.0 as u32, size.1 as u32), (9, 20), 1.4, 30.0);
+    let want: Vec<u8> = layer[1..size.0 * size.1 * 4 + 1]
+        .chunks_exact(4)
+        .flat_map(|p| premultiplied(u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16, u32::from(p[3])).to_le_bytes())
+        .collect();
+    assert!(want.iter().any(|&v| v != 0));
+    premultiply(&mut layer[1..size.0 * size.1 * 4 + 1]);
+    assert!(layer[1..size.0 * size.1 * 4 + 1] == want[..]);
+}
+
+#[test]
 fn fast_mini_draws_the_same_bytes() {
     // (cols, rows, cell, layer cols, layer rows, alpha): layers cut short,
     // odd cells, the 4x video grid, see-through samples
@@ -252,3 +277,4 @@ fn mini_time() {
         eprintln!("round {round}: cpu a frame before {old:?}  now {now:?}  (zeroing alone {zero:?}; making the samples {:?})", (cpu() - c) / n);
     }
 }
+

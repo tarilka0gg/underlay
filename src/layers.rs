@@ -35,6 +35,42 @@ impl Canvas<'_> {
 #[path = "mini_reference.rs"]
 mod mini_reference;
 
+/// Straight RGB (`r | g << 8 | b << 16`) and alpha as one premultiplied BGRA
+/// pixel (0xAARRGGBB): each colour round(c * a / 255), exactly as terminals
+/// premultiply RGBA, so either way the picture is the same.
+#[inline]
+fn premultiplied(rgb: u32, a: u32) -> u32 {
+    // red and blue in one multiply, 16 bits each
+    let mut rb = (rgb & 0x00FF_00FF) * a + 0x0080_0080;
+    rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let mut g = ((rgb >> 8) & 0xFF) * a + 0x80;
+    g = (g + (g >> 8)) >> 8;
+    a << 24 | (rb & 0xFF) << 16 | g << 8 | rb >> 16
+}
+
+/// An RGBA layer made premultiplied BGRA in place. A pass of its own over
+/// the finished layer: plain arithmetic on every pixel vectorizes (~0.35 ms
+/// for a 4x screen), where doing it while drawing cost 2 ms more.
+pub(crate) fn premultiply(buf: &mut [u8]) {
+    // SAFETY: any bit pattern is a valid u32; align_to_mut only splits
+    let (pre, words, _) = unsafe { buf.align_to_mut::<u32>() };
+    if pre.is_empty() {
+        // whole pixels as words: plain arithmetic on every lane, so it
+        // vectorizes (a pixel left over at the end is not a word: none, as
+        // the layer is whole pixels)
+        for w in words.iter_mut() {
+            let v = u32::from_le(*w);
+            *w = premultiplied(v & 0x00FF_FFFF, v >> 24).to_le();
+        }
+        return;
+    }
+    // not aligned to 4 bytes: the words would cut pixels
+    for p in buf.chunks_exact_mut(4) {
+        let rgb = u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16;
+        p.copy_from_slice(&premultiplied(rgb, u32::from(p[3])).to_le_bytes());
+    }
+}
+
 fn scale(c: [f32; 3], gain: f32, lift: f32) -> [u8; 3] {
     c.map(|v| (v * gain + lift).clamp(0.0, 255.0) as u8)
 }

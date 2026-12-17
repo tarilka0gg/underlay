@@ -41,8 +41,16 @@ enum Source<'a> {
 }
 
 /// One image slot: each [`Kitty::place`] replaces the previous picture of this id.
+/// Format number for premultiplied BGRA pixels (0xAARRGGBB, little-endian):
+/// not part of the kitty protocol. st-fast takes these to X as they are; ask
+/// with a query (`a=q,f=132`) before sending them anywhere.
+pub const PREMULTIPLIED: u32 = 132;
+
 pub struct Kitty {
     pub transfer: Transfer,
+    /// Layers are sent as [`PREMULTIPLIED`] pixels (drawn with
+    /// [`crate::Options::premultiplied`]), not RGBA.
+    pub premultiplied: bool,
     id: u32,
     sent: VecDeque<String>,
     counter: u32,
@@ -53,6 +61,7 @@ impl Kitty {
     pub fn new(transfer: Transfer, id: u32) -> Kitty {
         Kitty {
             transfer,
+            premultiplied: false,
             id: id.max(1),
             sent: VecDeque::new(),
             counter: 0,
@@ -127,7 +136,8 @@ impl Kitty {
         let z = if under { ",z=-1" } else { "" };
         write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
         let q = if self.replies { 0 } else { 2 };
-        let head = format!("a=T,f=32,s={w},v={h},i={id},p={id},c={cols},r={rows},q={q},C=1{z}");
+        let f = if self.premultiplied { PREMULTIPLIED } else { 32 };
+        let head = format!("a=T,f={f},s={w},v={h},i={id},p={id},c={cols},r={rows},q={q},C=1{z}");
         match self.transfer {
             Transfer::Shared => {
                 let name = format!("/underlay-{}-{}-{}", std::process::id(), id, self.counter);
