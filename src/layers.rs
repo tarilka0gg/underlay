@@ -104,11 +104,22 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         })
     });
     // the same as byte offsets in the layer, for letters wholly inside it
-    type LitAt = Vec<Vec<(usize, f32)>>;
+    // (byte offset from the letter's corner, alpha), and how many bytes from
+    // the corner the letter spans: one bounds check per letter
+    type LitAt = Vec<(Vec<(usize, u8)>, usize)>;
     let lit_at: [[LitAt; 2]; 2] = lit.each_ref().map(|row| {
-        row.each_ref()
-            .map(|set| set.iter().map(|l| l.iter().map(|&(dx, dy, a)| ((dy * width + dx) * 4, a)).collect()).collect())
+        row.each_ref().map(|set| {
+            set.iter()
+                .map(|l| {
+                    let at: Vec<(usize, u8)> = l.iter().map(|&(dx, dy, a)| ((dy * width + dx) * 4, a as u8)).collect();
+                    let span = at.iter().map(|&(o, _)| o + 4).max().unwrap_or(0);
+                    (at, span)
+                })
+                .collect()
+        })
     });
+    // gain * c + lift for the mean of two opaque samples, by their sum
+    let by_sum: [u8; 511] = std::array::from_fn(|sum| ((sum as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8);
     let draw_row = |r: usize, buf: &mut [u8]| {
         let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
         for half in 0..2 {
@@ -135,13 +146,14 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 // equal alphas (opaque video): (p a + q a) / 2a is exactly
                 // (p + q) / 2 in f32, all terms being small integers
                 let col = if p[3] == q[3] {
-                    let half = |k: usize| (f32::from(p[k]) + f32::from(q[k])) * 0.5;
-                    scale([half(0), half(1), half(2)], gain, lift)
+                    let sum = |k: usize| by_sum[usize::from(p[k]) + usize::from(q[k])];
+                    [sum(0), sum(1), sum(2)]
                 } else {
                     let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / weight;
                     scale([mix(0), mix(1), mix(2)], gain, lift)
                 };
                 let cov = weight * (0.5 / 255.0);
+                let opaque = p[3] == 255 && q[3] == 255;
                 // glyphs start on whole pixels inside their terminal cell
                 let ox = (x / 2) * cell.0 as usize + (x % 2) * gw as usize;
                 let oy = half * gh as usize;
@@ -150,9 +162,16 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 let glyph = &sets[half][right][index];
                 if ox + glyph.width() as usize <= cw && oy + glyph.height() as usize <= ch {
                     let base = (oy * cw + ox) * 4;
-                    for &(at, a) in &lit_at[half][right][index] {
-                        let i = base + at;
-                        canvas.buf[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], (a * cov) as u8]);
+                    let (at, span) = &lit_at[half][right][index];
+                    let dst = &mut canvas.buf[base..base + span];
+                    if opaque {
+                        for &(o, a) in at {
+                            dst[o..o + 4].copy_from_slice(&[col[0], col[1], col[2], a]);
+                        }
+                    } else {
+                        for &(o, a) in at {
+                            dst[o..o + 4].copy_from_slice(&[col[0], col[1], col[2], (f32::from(a) * cov) as u8]);
+                        }
                     }
                 } else {
                     // a letter cut by the layer's edge
