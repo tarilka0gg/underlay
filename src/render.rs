@@ -135,9 +135,9 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
         match style {
             Style::OverBraille => layers::braille(samples, canvas, c, 0.6),
             Style::EdgeBraille => layers::braille(samples, canvas, c, 0.9),
-            Style::OverMini => layers::mini(samples, canvas, c, 1.3, 30.0),
-            Style::EdgeMini => layers::mini(samples, canvas, c, 1.2, 20.0),
-            Style::Mini => layers::mini(samples, canvas, c, 1.4, 30.0),
+            Style::OverMini => layers::mini(samples, canvas, c, 1.3, 30.0, options.premultiplied),
+            Style::EdgeMini => layers::mini(samples, canvas, c, 1.2, 20.0, options.premultiplied),
+            Style::Mini => layers::mini(samples, canvas, c, 1.4, 30.0, options.premultiplied),
             Style::BrailleLetters => layers::letters(cells(), canvas, c, 0.55),
             Style::Image => {
                 let picture = picture.expect("the image style always has a picture");
@@ -145,7 +145,8 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
             }
             _ => unreachable!("text-only style"),
         }
-        if options.premultiplied {
+        // the mini styles draw premultiplied pixels themselves
+        if options.premultiplied && !draws_every_pixel(style) {
             layers::premultiply(&mut target[..iw as usize * ih as usize * 4]);
         }
         own.map(|own| RgbaImage::from_raw(iw, ih, own).expect("buffer of the image's size"))
@@ -205,6 +206,21 @@ pub fn render_samples_into(samples: &Samples, style: Style, options: &Options, l
     let options = Options { cols: samples.cols() as u16, rows: samples.rows() as u16, ..*options };
     let picture = (style == Style::Image).then(|| samples.to_image());
     draw(samples, picture.as_ref(), style, &options, Some(layer))
+}
+
+/// Like [`render_samples_into`] for a `layer` that may hold anything (an
+/// old picture: [`crate::kitty::Kitty::place_over`]). The mini styles write
+/// every pixel anyway; for the others the layer is cleared first.
+pub fn render_samples_over(samples: &Samples, style: Style, options: &Options, layer: &mut [u8]) -> Frame {
+    if !draws_every_pixel(style) {
+        layer.fill(0);
+    }
+    render_samples_into(samples, style, options, layer)
+}
+
+/// Styles whose layer drawing writes every pixel, blanks too.
+fn draws_every_pixel(style: Style) -> bool {
+    matches!(style, Style::Mini | Style::OverMini | Style::EdgeMini)
 }
 
 impl Drop for Frame {

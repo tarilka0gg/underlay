@@ -174,9 +174,19 @@ fn test_samples(cols: usize, rows: usize, seed: u32, alpha: bool) -> Samples {
 
 fn draw_both(s: &Samples, size: (u32, u32), cell: (u32, u32), gain: f32, lift: f32) -> (Vec<u8>, Vec<u8>) {
     let n = size.0 as usize * size.1 as usize * 4;
-    let (mut old, mut new) = (vec![0u8; n], vec![0u8; n]);
+    let mut old = vec![0u8; n];
     mini_ref(s, Canvas::new(&mut old, size.0, size.1), cell, gain, lift);
-    mini(s, Canvas::new(&mut new, size.0, size.1), cell, gain, lift);
+    // drawn over an old picture (junk): mini writes every pixel
+    let mut new = vec![0xA5u8; n];
+    mini(s, Canvas::new(&mut new, size.0, size.1), cell, gain, lift, false);
+    // premultiplied as it draws: the same as the RGBA layer premultiplied
+    let mut premul = vec![0x5Au8; n];
+    mini(s, Canvas::new(&mut premul, size.0, size.1), cell, gain, lift, true);
+    let mut want = old.clone();
+    premultiply(&mut want);
+    if let Some(at) = want.iter().zip(&premul).position(|(a, b)| a != b) {
+        panic!("premultiplied {size:?} {cell:?}: first difference at byte {at} ({} vs {})", want[at], premul[at]);
+    }
     (old, new)
 }
 
@@ -195,7 +205,7 @@ fn premultiplied_is_the_reference_premultiplied() {
     let s = test_samples(60, 20, 41, true);
     let size = (60 * 9, 20 * 20);
     let mut layer = vec![0u8; size.0 * size.1 * 4 + 4];
-    mini(&s, Canvas::new(&mut layer[1..], size.0 as u32, size.1 as u32), (9, 20), 1.4, 30.0);
+    mini(&s, Canvas::new(&mut layer[1..], size.0 as u32, size.1 as u32), (9, 20), 1.4, 30.0, false);
     let want: Vec<u8> = layer[1..size.0 * size.1 * 4 + 1]
         .chunks_exact(4)
         .flat_map(|p| premultiplied(u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16, u32::from(p[3])).to_le_bytes())
@@ -222,6 +232,8 @@ fn fast_mini_draws_the_same_bytes() {
         (17, 5, (11, 23), 17, 5, true),
         (424, 106, (4, 10), 424, 106, false),
         (100, 30, (5, 11), 100, 30, true),
+        // a layer taller than the picture: blank rows below
+        (40, 6, (2, 5), 40, 9, false),
     ];
     for (i, &(cols, rows, cell, lc, lr, alpha)) in cases.iter().enumerate() {
         let s = test_samples(cols, rows, i as u32 + 1, alpha);
@@ -261,7 +273,7 @@ fn mini_time() {
         let c = cpu();
         for _ in 0..n {
             buf.fill(0);
-            mini(&s, Canvas::new(&mut buf, size.0, size.1), cell, 1.4, 30.0);
+            mini(&s, Canvas::new(&mut buf, size.0, size.1), cell, 1.4, 30.0, std::env::var("PREMUL").is_ok());
         }
         let now = (cpu() - c) / n;
         let c = cpu();

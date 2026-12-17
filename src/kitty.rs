@@ -38,14 +38,28 @@ const KEEP: usize = 3;
 enum Source<'a> {
     Bytes(&'a [u8]),
     Fill(&'a mut dyn FnMut(&mut [u8])),
+    /// Drawn into a buffer that may hold an old picture.
+    Over(&'a mut dyn FnMut(&mut [u8])),
 }
 
-/// One image slot: each [`Kitty::place`] replaces the previous picture of this id.
+/// Buffers [`Kitty::place_over`] draws into in turn. A buffer is drawn again
+/// four pictures after it was sent: the terminal has long taken it by then
+/// (a caller that waits for answers, as yt does, keeps two on their way).
+const RING: usize = 4;
+
+/// [`Kitty::place_over`]'s shared memory objects, kept mapped.
+struct Ring {
+    len: usize,
+    next: usize,
+    slots: Vec<shm::Mapped>,
+}
+
 /// Format number for premultiplied BGRA pixels (0xAARRGGBB, little-endian):
 /// not part of the kitty protocol. st-fast takes these to X as they are; ask
 /// with a query (`a=q,f=132`) before sending them anywhere.
 pub const PREMULTIPLIED: u32 = 132;
 
+/// One image slot: each [`Kitty::place`] replaces the previous picture of this id.
 pub struct Kitty {
     pub transfer: Transfer,
     /// Layers are sent as [`PREMULTIPLIED`] pixels (drawn with
@@ -55,6 +69,7 @@ pub struct Kitty {
     sent: VecDeque<String>,
     counter: u32,
     replies: bool,
+    ring: Option<Ring>,
 }
 
 impl Kitty {
@@ -66,6 +81,7 @@ impl Kitty {
             sent: VecDeque::new(),
             counter: 0,
             replies: false,
+            ring: None,
         }
     }
 
@@ -119,6 +135,47 @@ impl Kitty {
         self.send(out, size, (col, row, cols, rows, under), Source::Fill(&mut once))
     }
 
+    /// Like [`Kitty::place_with`], but `fill` must write every byte: the
+    /// buffer may hold an old picture ([`crate::render_samples_over`]).
+    /// With shared memory a few objects are made once and drawn in turn,
+    /// each picture sent under a new name linked to one of them: no memory
+    /// made, mapped, zeroed and freed for every picture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_over(
+        &mut self,
+        out: &mut Vec<u8>,
+        size: (u32, u32),
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+        under: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> io::Result<()> {
+        let mut fill = Some(fill);
+        let mut once = |buf: &mut [u8]| {
+            if let Some(f) = fill.take() {
+                f(buf);
+            }
+        };
+        self.send(out, size, (col, row, cols, rows, under), Source::Over(&mut once))
+    }
+
+    /// The next of [`Ring`]'s buffers drawn by `fill` and linked as `name`.
+    fn ring_fill(&mut self, name: &str, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> io::Result<()> {
+        if self.ring.as_ref().is_none_or(|r| r.len != len) {
+            self.ring = None;
+            let base = format!("/underlay-{}-{}-r", std::process::id(), self.id);
+            let slots = (0..RING).map(|k| shm::Mapped::create(&format!("{base}{k}"), len)).collect::<io::Result<Vec<_>>>()?;
+            self.ring = Some(Ring { len, next: 0, slots });
+        }
+        let ring = self.ring.as_mut().expect("made above");
+        let slot = &mut ring.slots[ring.next];
+        ring.next = (ring.next + 1) % RING;
+        fill(slot.buf());
+        slot.link(name)
+    }
+
     fn send(&mut self, out: &mut Vec<u8>, size: (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
         // on failure take back the cursor save and move written so far
         let mark = out.len();
@@ -145,6 +202,7 @@ impl Kitty {
                 match pixels {
                     Source::Bytes(bytes) => shm::write(&name, bytes)?,
                     Source::Fill(fill) => shm::fill(&name, len, fill)?,
+                    Source::Over(fill) => self.ring_fill(&name, len, fill)?,
                 }
                 write!(out, "\x1b_G{head},t=s;{}\x1b\\", STANDARD.encode(&name))?;
                 self.sent.push_back(name);
@@ -158,7 +216,7 @@ impl Kitty {
                 let filled;
                 let raw = match pixels {
                     Source::Bytes(bytes) => bytes,
-                    Source::Fill(fill) => {
+                    Source::Fill(fill) | Source::Over(fill) => {
                         let mut buf = vec![0u8; len];
                         fill(&mut buf);
                         filled = buf;
@@ -243,6 +301,75 @@ fn chunks(out: &mut Vec<u8>, head: &str, data: &str) -> io::Result<()> {
 
 pub(crate) mod shm {
     use std::io;
+
+    /// A shared memory object of our own, mapped until dropped (then
+    /// unmapped and unlinked; names linked to it stay valid).
+    pub struct Mapped {
+        name: String,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    // SAFETY: the mapping is ours alone; it is only written through `&mut`.
+    unsafe impl Send for Mapped {}
+    unsafe impl Sync for Mapped {}
+
+    impl Mapped {
+        #[cfg(unix)]
+        pub fn create(name: &str, len: usize) -> io::Result<Mapped> {
+            use rustix::{fs, mm, shm};
+            // left by an earlier process of the same pid
+            unlink(name);
+            let fd = shm::open(
+                name,
+                shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
+                fs::Mode::RUSR | fs::Mode::WUSR,
+            )?;
+            let made = (|| {
+                fs::ftruncate(&fd, len.max(1) as u64)?;
+                // SAFETY: a fresh shared mapping of our own new object.
+                let ptr = unsafe {
+                    mm::mmap(std::ptr::null_mut(), len.max(1), mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED, &fd, 0)?
+                };
+                let mapped = Mapped { name: name.to_owned(), ptr: ptr.cast(), len };
+                // names are linked to it: check that works here at all
+                let probe = format!("{name}-probe");
+                mapped.link(&probe)?;
+                unlink(&probe);
+                Ok(mapped)
+            })();
+            if made.is_err() {
+                unlink(name);
+            }
+            made
+        }
+
+        #[cfg(not(unix))]
+        pub fn create(_name: &str, _len: usize) -> io::Result<Mapped> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn buf(&mut self) -> &mut [u8] {
+            // SAFETY: `len` bytes mapped by `create`, ours until drop.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+
+        /// Make `to` another name of this object (Linux: /dev/shm).
+        pub fn link(&self, to: &str) -> io::Result<()> {
+            std::fs::hard_link(format!("/dev/shm{}", self.name), format!("/dev/shm{to}"))
+        }
+    }
+
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            // SAFETY: mapped by `create` with this length, not used after.
+            unsafe {
+                let _ = rustix::mm::munmap(self.ptr.cast(), self.len.max(1));
+            }
+            unlink(&self.name);
+        }
+    }
 
     #[cfg(unix)]
     pub fn write(name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -354,6 +481,33 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn place_over_draws_a_ring_of_objects_under_new_names() {
+        use std::os::unix::fs::MetadataExt;
+        let mut kitty = Kitty::new(Transfer::Shared, 13);
+        let (mut names, mut inodes) = (Vec::new(), Vec::new());
+        for frame in 0..RING as u8 + 2 {
+            let mut out = Vec::new();
+            kitty.place_over(&mut out, (4, 2), 0, 0, 2, 1, true, |buf| buf.fill(frame + 1)).unwrap();
+            let name = kitty.sent.back().unwrap().clone();
+            assert!(text(out).contains(&format!("t=s;{}", STANDARD.encode(&name))));
+            // what the terminal reads under the new name, before the next picture
+            let path = format!("/dev/shm{name}");
+            assert_eq!(std::fs::read(&path).unwrap(), vec![frame + 1; 32]);
+            inodes.push(std::fs::metadata(&path).unwrap().ino());
+            // the terminal unlinks what it read
+            shm::unlink(&name);
+            names.push(name);
+        }
+        // the same objects again after RING pictures
+        assert_eq!(inodes[RING], inodes[0]);
+        assert_ne!(inodes[1], inodes[0]);
+        let ring = format!("/dev/shm/underlay-{}-13-r0", std::process::id());
+        assert!(std::path::Path::new(&ring).exists());
+        drop(kitty);
+        assert!(!std::path::Path::new(&ring).exists(), "the ring goes with the slot");
+    }
+
     #[test]
     fn shared_memory_sends_only_a_name_and_unlinks_what_the_terminal_left() {
         let image = RgbaImage::new(16, 16);
