@@ -128,7 +128,27 @@ impl Groups {
         // (its spare lanes); writes stay inside `out` (whole groups).
         unsafe {
             let round = _mm_set1_epi32(16384);
+            let round8 = _mm256_set1_epi32(16384);
+            // groups g and g + 1 in one register (one per 128-bit half), the
+            // pairs' shuffles and weights next to each other in memory
+            let pair = |g: usize| {
+                let lo = _mm_loadu_si128(mixed.as_ptr().add(self.start[g] as usize).cast());
+                let hi = _mm_loadu_si128(mixed.as_ptr().add(self.start[g + 1] as usize).cast());
+                let v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+                let pairs = _mm256_shuffle_epi8(v, _mm256_loadu_si256(self.shuffle.as_ptr().add(g).cast()));
+                let sum = _mm256_madd_epi16(pairs, _mm256_loadu_si256(self.weights.as_ptr().add(g).cast()));
+                _mm256_srai_epi32(_mm256_add_epi32(sum, round8), 15)
+            };
+            // in dwords after the packs: [g, g+2, -, - | g+1, g+3, -, -]
+            let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
             let mut g = 0;
+            while g + 4 <= self.start.len() {
+                let (a, b) = (pair(g), pair(g + 2));
+                let bytes = _mm256_packus_epi16(_mm256_packs_epi32(a, b), _mm256_setzero_si256());
+                let bytes = _mm256_permutevar8x32_epi32(bytes, order);
+                _mm_storeu_si128(out.as_mut_ptr().add(4 * g).cast(), _mm256_castsi256_si128(bytes));
+                g += 4;
+            }
             while g + 2 <= self.start.len() {
                 let two = [g, g + 1].map(|g| {
                     let v = _mm_loadu_si128(mixed.as_ptr().add(self.start[g] as usize).cast());
