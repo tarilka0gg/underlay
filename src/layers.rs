@@ -424,6 +424,15 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     crate::workers::run(jobs);
 }
 
+/// Tests: run `f` with mini drawing on one thread.
+#[cfg(test)]
+pub(crate) fn mini_threads_one<T>(f: impl FnOnce() -> T) -> T {
+    FORCE_THREADS.with(|t| t.set(Some(1)));
+    let r = f();
+    FORCE_THREADS.with(|t| t.set(None));
+    r
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: draw on this many threads.

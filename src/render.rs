@@ -198,6 +198,18 @@ pub fn layer_size(samples: &Samples, style: Style, options: &Options) -> Option<
     Some((u32::from(options.cols) * cw, u32::from(layer_rows) * ch))
 }
 
+/// [`layer_size`] for the grid of `options.cols` x `options.rows` cells,
+/// without samples (for [`render_yuv420_layer`]). Not for the image style,
+/// whose layer depends on the picture.
+pub fn layer_size_for(style: Style, options: &Options) -> Option<(u32, u32)> {
+    if style == Style::Image {
+        return None;
+    }
+    let (cw, ch) = layer_cell(style, None, options)?;
+    let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
+    Some((u32::from(options.cols) * cw, u32::from(layer_rows) * ch))
+}
+
 /// Like [`render_samples`], drawing the layer into `layer` (zeroed RGBA, at
 /// least [`layer_size`]'s pixels) instead of a new image: memory shared
 /// with the terminal, say ([`crate::kitty::Kitty::place_with`]), so a frame
@@ -216,6 +228,38 @@ pub fn render_samples_over(samples: &Samples, style: Style, options: &Options, l
         layer.fill(0);
     }
     render_samples_into(samples, style, options, layer)
+}
+
+/// Only the layer of an I420 picture (BT.709 TV range, `size` pixels, at
+/// `at` in the sample grid of `options.cols` x `options.rows` cells) in a
+/// style without text: the same bytes as [`Samples::from_yuv420`] and
+/// [`render_samples_over`], drawn into `layer` (which may hold an old
+/// picture; [`layer_size`]'s pixels). The mini style at one pixel a letter
+/// (4x video) goes in one pass, without samples or text cells. False for a
+/// style with text: draw those with [`render_samples_over`].
+pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), style: Style, options: &Options, layer: &mut [u8]) -> bool {
+    if style != Style::Mini {
+        return false;
+    }
+    let Some(c) = layer_cell(style, None, options) else { return true };
+    let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
+    let layer_rows = usize::from(options.layer_rows.unwrap_or(options.rows).min(options.rows));
+    let (width, height) = (cols * c.0 as usize, layer_rows * c.1 as usize);
+    let layer = &mut layer[..width * height * 4];
+    let grid = (cols * crate::sample::PER_X, rows * crate::sample::PER_Y);
+    let (w, h) = (size.0 as usize, size.1 as usize);
+    // the mini style's colour (see `draw`)
+    if let Some(fused) = crate::fused::Fused::new(c, 1.4, 30.0) {
+        let bands = layer_rows.min(rows);
+        let (drawn, below) = layer.split_at_mut(width * bands * c.1 as usize * 4);
+        if fused.draw(planes, (w, h), at, grid, drawn, bands, options.premultiplied) {
+            below.fill(0);
+            return true;
+        }
+    }
+    let samples = Samples::from_yuv420(planes, size.0, size.1, cols, rows, at.0, at.1);
+    layers::mini(&samples, layers::Canvas::new(layer, width as u32, height as u32), c, 1.4, 30.0, options.premultiplied);
+    true
 }
 
 /// Styles whose layer drawing writes every pixel, blanks too.

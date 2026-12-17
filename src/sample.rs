@@ -58,7 +58,7 @@ fn pack(rgb: [f32; 3], alpha: f32) -> [u8; 4] {
 
 /// BT.709 TV-range YUV to sRGB in 16.16 fixed point: five 256-entry tables,
 /// so a pixel costs adds and shifts (the float version took 8 ms a frame).
-struct YuvTables {
+pub(crate) struct YuvTables {
     y: [i32; 256],
     rv: [i32; 256],
     gu: [i32; 256],
@@ -67,7 +67,7 @@ struct YuvTables {
 }
 
 impl YuvTables {
-    fn new() -> YuvTables {
+    pub(crate) fn new() -> YuvTables {
         let fix = |v: f32| (v * 65536.0).round() as i32;
         let luma = |i: usize| (i as f32 - 16.0) * (255.0 / 219.0);
         let chroma = |i: usize| (i as f32 - 128.0) * (255.0 / 224.0);
@@ -83,7 +83,7 @@ impl YuvTables {
     /// The chroma terms of (u, v) for red, green and blue: shared by the two
     /// pixels of a 4:2:0 pair.
     #[inline]
-    fn chroma(&self, u: u8, v: u8) -> [i32; 3] {
+    pub(crate) fn chroma(&self, u: u8, v: u8) -> [i32; 3] {
         let (u, v) = (usize::from(u), usize::from(v));
         [self.rv[v], self.gu[u] + self.gv[v], self.bu[u]]
     }
@@ -227,6 +227,8 @@ impl Samples {
         // vectorizes: the chroma terms once per chroma row (two luma rows share
         // it), then per row the luma lookups, then clamp, pack and luma.
         let (mut cr, mut cg, mut cb, mut l) = (vec![0i32; across], vec![0i32; across], vec![0i32; across], vec![0i32; across]);
+        // nothing of the picture in the grid (placed beyond its edge)
+        let down = if across == 0 { 0 } else { down };
         for y in 0..down {
             if y % 2 == 0 {
                 let us = &u_plane[(y / 2) * cw..];

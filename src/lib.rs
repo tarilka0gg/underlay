@@ -20,6 +20,7 @@
 //! ```
 
 mod atlas;
+mod fused;
 pub mod kitty;
 mod layers;
 mod pool;
@@ -31,6 +32,6 @@ pub mod term;
 mod text;
 mod workers;
 
-pub use render::{Cell, Frame, Options, layer_size, render, render_samples, render_samples_into, render_samples_over};
+pub use render::{Cell, Frame, Options, layer_size, layer_size_for, render, render_samples, render_samples_into, render_samples_over, render_yuv420_layer};
 pub use sample::Samples;
 pub use style::Style;
