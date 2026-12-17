@@ -31,6 +31,10 @@ impl Canvas<'_> {
     }
 }
 
+#[cfg(test)]
+#[path = "mini_reference.rs"]
+mod mini_reference;
+
 fn scale(c: [f32; 3], gain: f32, lift: f32) -> [u8; 3] {
     c.map(|v| (v * gain + lift).clamp(0.0, 255.0) as u8)
 }
@@ -120,8 +124,137 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     });
     // gain * c + lift for the mean of two opaque samples, by their sum
     let by_sum: [u8; 511] = std::array::from_fn(|sum| ((sum as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8);
-    let draw_row = |r: usize, buf: &mut [u8]| {
-        let canvas = Canvas { width, height: buf.len() / (width * 4), buf };
+    // the fast path, for opaque letters whose whole box lies in the layer, as
+    // video almost all is: first each letter and colour of a row of letters
+    // (plain arithmetic, no lookups by shape), then the layer one pixel row
+    // at a time, every pixel of every box in order (32-bit stores, no
+    // branches on the letter). Boxes must tile the cell exactly and every
+    // glyph of a set fill its box: a box's unlit pixels are then written as
+    // the zeros they already are, and no box covers another's pixels.
+    let box_size = |lower: usize, right: usize| {
+        let (w, h) = sizes(lower, right);
+        (w as usize, h as usize)
+    };
+    let tiles = gw + sizes(0, 1).0 == cell.0 && gh + sizes(1, 0).1 == cell.1;
+    let uniform = (0..2).all(|h| (0..2).all(|r| sets[h][r].iter().all(|g| (g.width() as usize, g.height() as usize) == box_size(h, r))));
+    let fast = tiles && uniform;
+    // ink[lower][dy][right]: for each letter, its box row dy as alpha << 24
+    // (letter 0 blank, as the slow path skips it)
+    let ink: [Vec<[Vec<u32>; 2]>; 2] = [0, 1].map(|lower| {
+        (0..box_size(lower, 0).1)
+            .map(|dy| {
+                [0, 1].map(|right| {
+                    let bw = box_size(lower, right).0;
+                    let mut words = vec![0u32; atlas::MINI_CHARS * bw];
+                    for (i, l) in lit[lower][right].iter().enumerate().skip(1) {
+                        for &(dx, ly, a) in l {
+                            if ly == dy && dx < bw {
+                                words[i * bw + dx] = u32::from(a as u8) << 24;
+                            }
+                        }
+                    }
+                    words
+                })
+            })
+            .collect()
+    });
+    // one thread's working rows, kept from band to band (allocating them for
+    // every band made musl's malloc lock the threads' hot spot)
+    #[derive(Default)]
+    struct Scratch {
+        letter: Vec<u8>,
+        colour: Vec<u32>,
+        // by half, by letter: drawn by the fast path
+        done: [Vec<bool>; 2],
+    }
+    // draws what it can of letter row `half` of band `r`, marking those
+    // letters in `scratch.done[half]` (left empty when it draws nothing)
+    let fast_half = |r: usize, half: usize, ch: usize, buf: &mut [u8], scratch: &mut Scratch| {
+        scratch.done[half].clear();
+        let y = r * 2 + half;
+        let (top, bottom) = (y * 2 * s.width, (y * 2 + 1) * s.width);
+        let (wl, wr) = (box_size(half, 0).0, box_size(half, 1).0);
+        let (oy, bh) = (half * gh as usize, box_size(half, 0).1);
+        if !fast || bottom + s.width > s.px.len() || oy + bh > ch {
+            return;
+        }
+        // SAFETY: any bit pattern is a valid u32; align_to_mut only splits
+        let (pre, words, _) = unsafe { buf.align_to_mut::<u32>() };
+        if !pre.is_empty() {
+            return;
+        }
+        // letters whose box ends inside the layer's width (pairs: left, right)
+        let pairs = (width / cell.0 as usize).min(s.width / 2);
+        let n = pairs * 2;
+        let (ltop, lbottom) = (&s.luma[top..top + n], &s.luma[bottom..bottom + n]);
+        let (ptop, pbottom) = (&s.px[top..top + n], &s.px[bottom..bottom + n]);
+        let Scratch { letter, colour, done } = scratch;
+        let done = &mut done[half];
+        letter.resize(n, 0);
+        colour.resize(n, 0);
+        done.resize(s.width, false);
+        // simple loops the compiler can vectorize; the same values as the
+        // slow path (`as i32` and `as usize` agree on these: NaN and
+        // negatives give 0, the top is clamped)
+        for ((l, &t), &b) in letter.iter_mut().zip(ltop).zip(lbottom) {
+            let level = (t + b) * 0.5;
+            *l = ((level * atlas::MINI_CHARS as f32) as i32).clamp(0, atlas::MINI_CHARS as i32 - 1) as u8;
+        }
+        for ((d, p), q) in done.iter_mut().zip(ptop).zip(pbottom) {
+            *d = p[3] == 255 && q[3] == 255;
+        }
+        for ((c, p), q) in colour.iter_mut().zip(ptop).zip(pbottom) {
+            let sum = |k: usize| u32::from(by_sum[usize::from(p[k]) + usize::from(q[k])]);
+            *c = sum(0) | sum(1) << 8 | sum(2) << 16;
+        }
+        if wl == 1 && wr == 1 {
+            // one pixel a letter (cells two pixels wide, 4x video): pixel x
+            // of a row is letter x; tables padded to 16 so `& 15` needs no
+            // bounds check (letters are below MINI_CHARS)
+            for dy in 0..bh {
+                let row = &mut words[(oy + dy) * width..(oy + dy) * width + n];
+                let [left, right] = &ink[half][dy];
+                let mut tl = [0u32; 16];
+                let mut tr = [0u32; 16];
+                tl[..atlas::MINI_CHARS].copy_from_slice(left);
+                tr[..atlas::MINI_CHARS].copy_from_slice(right);
+                let pixel = |a: u32, c: u32| ((c | a) & u32::from(a != 0).wrapping_neg()).to_le();
+                let it = row.chunks_exact_mut(2).zip(letter.chunks_exact(2)).zip(colour.chunks_exact(2)).zip(done.chunks_exact(2));
+                for (((dst, l), c), d) in it {
+                    if d[0] {
+                        dst[0] = pixel(tl[usize::from(l[0] & 15)], c[0]);
+                    }
+                    if d[1] {
+                        dst[1] = pixel(tr[usize::from(l[1] & 15)], c[1]);
+                    }
+                }
+            }
+            return;
+        }
+        for dy in 0..bh {
+            let row = &mut words[(oy + dy) * width..(oy + dy) * width + pairs * cell.0 as usize];
+            let [left, right] = &ink[half][dy];
+            for (c, cell_px) in row.chunks_exact_mut(cell.0 as usize).enumerate() {
+                let (l, rt) = cell_px.split_at_mut(wl);
+                for (x, table, w, out) in [(2 * c, left, wl, l), (2 * c + 1, right, wr, rt)] {
+                    if done[x] {
+                        let at = usize::from(letter[x]) * w;
+                        for (dst, &a) in out.iter_mut().zip(&table[at..at + w]) {
+                            let keep = u32::from(a != 0).wrapping_neg();
+                            *dst = ((colour[x] | a) & keep).to_le();
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let draw_row = |r: usize, buf: &mut [u8], scratch: &mut Scratch| {
+        let ch = buf.len() / (width * 4);
+        for half in 0..2 {
+            fast_half(r, half, ch, &mut *buf, scratch);
+        }
+        let done = &scratch.done;
+        let canvas = Canvas { width, height: ch, buf };
         for half in 0..2 {
             let y = r * 2 + half;
             // the letter's two samples, one under the other
@@ -130,6 +263,9 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 break;
             }
             for x in 0..s.width {
+                if done[half].get(x).is_some_and(|&d| d) {
+                    continue;
+                }
                 // luma(mean colour) x coverage is the mean of the samples'
                 // luma x alpha: decide on the letter before any colour work
                 let level = (s.luma[top + x] + s.luma[bottom + x]) * 0.5;
@@ -189,8 +325,9 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     let bands: Vec<&mut [u8]> = canvas.buf[..width * height * 4].chunks_mut(band).take(cell_rows).collect();
     let threads = workers(width * cell.1 as usize * bands.len());
     if threads <= 1 {
+        let mut scratch = Scratch::default();
         for (r, buf) in bands.into_iter().enumerate() {
-            draw_row(r, buf);
+            draw_row(r, buf, &mut scratch);
         }
         return;
     }
@@ -202,18 +339,31 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         let rest = bands.split_off(per.min(bands.len()));
         let mine = std::mem::replace(&mut bands, rest);
         jobs.push(Box::new(move || {
+            let mut scratch = Scratch::default();
             for (r, buf) in mine {
-                draw_row(r, buf);
+                draw_row(r, buf, &mut scratch);
             }
         }));
     }
     crate::workers::run(jobs);
 }
 
-/// Threads worth using for a layer of `pixels`: one per ~250k pixels, at most 8.
+#[cfg(test)]
+thread_local! {
+    /// Tests: draw on this many threads.
+    static FORCE_THREADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Threads worth using for a layer of `pixels`: one per ~750k pixels, at
+/// most 4. Each thread costs CPU of its own (8 threads took a quarter more
+/// in all than one); a full 4x screen, ~1.8M pixels, gets two.
 fn workers(pixels: usize) -> usize {
+    #[cfg(test)]
+    if let Some(n) = FORCE_THREADS.with(|t| t.get()) {
+        return n;
+    }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (pixels / 250_000).clamp(1, cores.min(16))
+    (pixels / 750_000).clamp(1, cores.min(4))
 }
 
 /// One big dim letter per cell; colour `gain * c + 20`.
