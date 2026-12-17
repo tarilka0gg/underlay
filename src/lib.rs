@@ -29,6 +29,7 @@ mod style;
 #[cfg(unix)]
 pub mod term;
 mod text;
+mod workers;
 
 pub use render::{Cell, Frame, Options, layer_size, render, render_samples, render_samples_into};
 pub use sample::Samples;

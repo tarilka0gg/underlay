@@ -196,18 +196,18 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     }
     let per = bands.len().div_ceil(threads);
     let mut bands = bands.into_iter().enumerate().collect::<Vec<_>>();
-    std::thread::scope(|scope| {
-        while !bands.is_empty() {
-            let rest = bands.split_off(per.min(bands.len()));
-            let mine = std::mem::replace(&mut bands, rest);
-            let draw_row = &draw_row;
-            scope.spawn(move || {
-                for (r, buf) in mine {
-                    draw_row(r, buf);
-                }
-            });
-        }
-    });
+    let draw_row = &draw_row;
+    let mut jobs: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::new();
+    while !bands.is_empty() {
+        let rest = bands.split_off(per.min(bands.len()));
+        let mine = std::mem::replace(&mut bands, rest);
+        jobs.push(Box::new(move || {
+            for (r, buf) in mine {
+                draw_row(r, buf);
+            }
+        }));
+    }
+    crate::workers::run(jobs);
 }
 
 /// Threads worth using for a layer of `pixels`: one per ~250k pixels, at most 8.
