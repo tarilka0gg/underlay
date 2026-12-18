@@ -5,7 +5,7 @@
 //! computed instead (exactly: see the notes by each), so nothing is gathered,
 //! and the 11 MB of samples a 4x frame made are never written.
 
-use crate::atlas::{self, Atlas};
+use crate::atlas;
 use crate::sample::YuvTables;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -39,7 +39,7 @@ impl Fused {
             return None;
         }
         let ink = [0, 1].map(|half| {
-            let glyphs = atlas::glyphs(Atlas::Mini, 1, heights[half]);
+            let glyphs = crate::layers::mini_glyphs(1, heights[half], 2);
             (0..heights[half] as usize)
                 .map(|dy| {
                     let mut row = [0u8; 16];
@@ -51,7 +51,7 @@ impl Fused {
                 .collect::<Vec<_>>()
         });
         let glyphs_fit = [0, 1].into_iter().all(|half| {
-            atlas::glyphs(Atlas::Mini, 1, heights[half]).iter().all(|g| (g.width(), g.height()) == (1, heights[half]))
+            crate::layers::mini_glyphs(1, heights[half], 2).iter().all(|g| (g.width(), g.height()) == (1, heights[half]))
         });
         if !glyphs_fit || lift.fract() != 0.0 || !(0.0..=255.0).contains(&lift) {
             return None;
@@ -260,9 +260,14 @@ impl Fused {
                     // pshufb index: the letter in both 16-bit halves, the high bytes zero
                     let idx = _mm256_or_si256(_mm256_or_si256(letter, _mm256_slli_epi32(letter, 16)), hi80);
                     let colour = |a: __m256i, b: __m256i| _mm256_min_epi16(_mm256_add_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(a, b), mul), lift), c255);
-                    let cx = colour(xt, xb); // [b, r]
-                    let cgr = colour(gt, gb); // [g, lift]
+                    // [b, r] and [g, lift]: the letter's colour, or with
+                    // letters two pixels high each row's own sample
+                    // (layers::mini's `split`)
+                    let split = self.cell_h == 4;
+                    let cxs = if split { [colour(xt, xt), colour(xb, xb)] } else { [colour(xt, xb); 2] };
+                    let cgrs = if split { [colour(gt, gt), colour(gb, gb)] } else { [colour(gt, gb); 2] };
                     for (dy, &tab) in tabs.iter().enumerate() {
+                        let (cx, cgr) = (cxs[dy.min(1)], cgrs[dy.min(1)]);
                         let a = _mm256_shuffle_epi8(tab, idx); // [alpha, alpha]
                         let pixels = if premul {
                             let times = |c: __m256i| {
@@ -362,7 +367,7 @@ mod tests {
     fn the_common_case_takes_the_one_pass() {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
-            let f = super::Fused::new((2, 5), 1.4, 30.0).expect("4x cells");
+            let f = super::Fused::new((2, 5), crate::layers::MINI_COLOUR.0, crate::layers::MINI_COLOUR.1).expect("4x cells");
             let (w, h) = (1645, 832);
             let p = planes(w, h, 3, 1);
             let mut layer = vec![0u8; 1696 * 1040 * 4];

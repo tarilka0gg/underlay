@@ -19,9 +19,11 @@ pub(crate) fn mini_ref(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32,
     };
     let sets: [[atlas::Glyphs; 2]; 2] = [0, 1].map(|lower| [0, 1].map(|right| {
         let (w, h) = sizes(lower, right);
-        atlas::glyphs(Atlas::Mini, w, h)
+        crate::layers::mini_glyphs(w, h, cell.0)
     }));
     let (width, height) = (canvas.width, canvas.height);
+    // both letters of a cell two pixels high, as their two samples are
+    let split = cell.1 == 4;
     let band = width * cell.1 as usize * 4;
     if band == 0 {
         return;
@@ -91,6 +93,14 @@ pub(crate) fn mini_ref(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32,
                     let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / weight;
                     scale([mix(0), mix(1), mix(2)], gain, lift)
                 };
+                // letters two pixels high: a pixel row is a sample, so each
+                // row takes its own sample's colour and the picture keeps
+                // every row it has
+                let cols = if split {
+                    [scale([p[0], p[1], p[2]].map(f32::from), gain, lift), scale([q[0], q[1], q[2]].map(f32::from), gain, lift)]
+                } else {
+                    [col, col]
+                };
                 let cov = weight * (0.5 / 255.0);
                 let opaque = p[3] == 255 && q[3] == 255;
                 // glyphs start on whole pixels inside their terminal cell
@@ -105,10 +115,12 @@ pub(crate) fn mini_ref(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32,
                     let dst = &mut canvas.buf[base..base + span];
                     if opaque {
                         for &(o, a) in at {
+                            let col = cols[(o / (cw * 4)).min(1)];
                             dst[o..o + 4].copy_from_slice(&[col[0], col[1], col[2], a]);
                         }
                     } else {
                         for &(o, a) in at {
+                            let col = cols[(o / (cw * 4)).min(1)];
                             dst[o..o + 4].copy_from_slice(&[col[0], col[1], col[2], (f32::from(a) * cov) as u8]);
                         }
                     }
@@ -118,6 +130,7 @@ pub(crate) fn mini_ref(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32,
                         let (px, py) = (ox + dx, oy + dy);
                         if px < cw && py < ch {
                             let i = (py * cw + px) * 4;
+                            let col = cols[dy.min(1)];
                             canvas.buf[i..i + 4].copy_from_slice(&[col[0], col[1], col[2], (a * cov) as u8]);
                         }
                     }

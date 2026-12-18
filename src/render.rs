@@ -137,7 +137,7 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
             Style::EdgeBraille => layers::braille(samples, canvas, c, 0.9),
             Style::OverMini => layers::mini(samples, canvas, c, 1.3, 30.0, options.premultiplied),
             Style::EdgeMini => layers::mini(samples, canvas, c, 1.2, 20.0, options.premultiplied),
-            Style::Mini => layers::mini(samples, canvas, c, 1.4, 30.0, options.premultiplied),
+            Style::Mini => layers::mini(samples, canvas, c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1, options.premultiplied),
             Style::BrailleLetters => layers::letters(cells(), canvas, c, 0.55),
             Style::Image => {
                 let picture = picture.expect("the image style always has a picture");
@@ -249,7 +249,7 @@ pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), 
     let grid = (cols * crate::sample::PER_X, rows * crate::sample::PER_Y);
     let (w, h) = (size.0 as usize, size.1 as usize);
     // the mini style's colour (see `draw`)
-    if let Some(fused) = crate::fused::Fused::new(c, 1.4, 30.0) {
+    if let Some(fused) = crate::fused::Fused::new(c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1) {
         let bands = layer_rows.min(rows);
         let (drawn, below) = layer.split_at_mut(width * bands * c.1 as usize * 4);
         if fused.draw(planes, (w, h), at, grid, drawn, bands, options.premultiplied) {
@@ -258,7 +258,7 @@ pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), 
         }
     }
     let samples = Samples::from_yuv420(planes, size.0, size.1, cols, rows, at.0, at.1);
-    layers::mini(&samples, layers::Canvas::new(layer, width as u32, height as u32), c, 1.4, 30.0, options.premultiplied);
+    layers::mini(&samples, layers::Canvas::new(layer, width as u32, height as u32), c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1, options.premultiplied);
     true
 }
 

@@ -6,6 +6,36 @@ use crate::sample::{self, Fit, PER_X, PER_Y, Samples};
 use crate::text::{BAYER, Cells};
 use image::RgbaImage;
 
+/// Colour of the plain mini style, `gain * c + lift`. The lift is grey added
+/// to every channel and the gain pushes bright colours past full: both wash
+/// a picture out (at 1.4 / 30 three quarters of a bright frame's pixels had
+/// a channel at full). These keep the letters bright with most of the
+/// picture's own saturation. The gain must be one the one-pass video path
+/// can do in whole numbers (`Fused::new`): a multiple of 1/32768.
+pub(crate) const MINI_COLOUR: (f32, f32) = (1.25, 12.0);
+
+/// The mini letters for one quarter of a cell of `cell_w` pixels across. In
+/// a cell two pixels wide a letter is one pixel wide: no shape is left of
+/// it, only a short column of lit and unlit pixels, the same in every cell,
+/// so flat areas showed as horizontal lines, and some brighter letters were
+/// fainter than darker ones. There a letter is its ink spread evenly over
+/// its pixels, and no letter is fainter than the one before it: the layer
+/// is the picture, dimmed smoothly towards the dark.
+pub(crate) fn mini_glyphs(w: u32, h: u32, cell_w: u32) -> atlas::Glyphs {
+    let glyphs = atlas::glyphs(Atlas::Mini, w, h);
+    if cell_w != 2 {
+        return glyphs;
+    }
+    let mut ink = 0;
+    let even = glyphs.iter().map(|g| {
+        let raw = g.as_raw();
+        let mean = raw.iter().map(|&a| u32::from(a)).sum::<u32>() / raw.len().max(1) as u32;
+        ink = ink.max(mean);
+        image::GrayImage::from_pixel(g.width(), g.height(), image::Luma([ink as u8]))
+    });
+    std::sync::Arc::new(even.collect())
+}
+
 /// RGBA pixels to draw a layer into: an image's own, or memory shared with
 /// the terminal.
 pub(crate) struct Canvas<'a> {
@@ -133,9 +163,11 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
     };
     let sets: [[atlas::Glyphs; 2]; 2] = [0, 1].map(|lower| [0, 1].map(|right| {
         let (w, h) = sizes(lower, right);
-        atlas::glyphs(Atlas::Mini, w, h)
+        mini_glyphs(w, h, cell.0)
     }));
     let (width, height) = (canvas.width, canvas.height);
+    // both letters of a cell two pixels high, as their two samples are
+    let split = cell.1 == 4;
     let band = width * cell.1 as usize * 4;
     if band == 0 {
         return;
@@ -217,6 +249,8 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         done: [Vec<bool>; 2],
         // one pixel row's alpha (one pixel a letter)
         alpha: Vec<u32>,
+        // with `split`: each letter's colour for its upper and lower row
+        rows: [Vec<u32>; 2],
     }
     // whether the fast path draws both letter rows of a band of `ch` pixel
     // rows: it then writes every pixel of the band (zeros for the letters it
@@ -239,7 +273,7 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         let n = pairs * 2;
         let (ltop, lbottom) = (&s.luma[top..top + n], &s.luma[bottom..bottom + n]);
         let (ptop, pbottom) = (&s.px[top..top + n], &s.px[bottom..bottom + n]);
-        let Scratch { letter, colour, done, alpha } = scratch;
+        let Scratch { letter, colour, done, alpha, rows } = scratch;
         let done = &mut done[half];
         letter.resize(n, 0);
         colour.resize(n, 0);
@@ -260,6 +294,17 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
             let sum = |k: usize| u32::from(by_sum[usize::from(p[k]) + usize::from(q[k])]);
             *c = sum(0) | sum(1) << 8 | sum(2) << 16;
         }
+        if split {
+            for (row, src) in rows.iter_mut().zip([ptop, pbottom]) {
+                row.resize(n, 0);
+                for (c, p) in row.iter_mut().zip(src) {
+                    let own = |k: usize| u32::from(by_sum[2 * usize::from(p[k])]);
+                    *c = own(0) | own(1) << 8 | own(2) << 16;
+                }
+            }
+        }
+        // the colours of pixel row `dy` of the letters
+        let colours = |dy: usize| -> &[u32] { if split { &rows[dy.min(1)] } else { colour } };
         if wl == 1 && wr == 1 {
             // one pixel a letter (cells two pixels wide, 4x video): pixel x
             // of a row is letter x; tables padded to 16 so `& 15` needs no
@@ -282,11 +327,11 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                 }
                 if premul {
                     // premultiplied(c, 0) is 0: no mask needed
-                    for ((dst, &a), &c) in row.iter_mut().zip(alpha.iter()).zip(colour.iter()) {
+                    for ((dst, &a), &c) in row.iter_mut().zip(alpha.iter()).zip(colours(dy).iter()) {
                         *dst = premultiplied(c, a).to_le();
                     }
                 } else {
-                    for ((dst, &a), &c) in row.iter_mut().zip(alpha.iter()).zip(colour.iter()) {
+                    for ((dst, &a), &c) in row.iter_mut().zip(alpha.iter()).zip(colours(dy).iter()) {
                         *dst = ((c | a << 24) & u32::from(a != 0).wrapping_neg()).to_le();
                     }
                 }
@@ -298,6 +343,7 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
             let (row, tail) = row.split_at_mut(pairs * cell.0 as usize);
             tail.fill(0);
             let [left, right] = &ink[half][dy];
+            let colour = colours(dy);
             for (c, cell_px) in row.chunks_exact_mut(cell.0 as usize).enumerate() {
                 let (l, rt) = cell_px.split_at_mut(wl);
                 for (x, table, w, out) in [(2 * c, left, wl, l), (2 * c + 1, right, wr, rt)] {
@@ -361,6 +407,14 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                     let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / weight;
                     scale([mix(0), mix(1), mix(2)], gain, lift)
                 };
+                // letters two pixels high: a pixel row is a sample, so each
+                // row takes its own sample's colour and the picture keeps
+                // every row it has
+                let cols = if split {
+                    [scale([p[0], p[1], p[2]].map(f32::from), gain, lift), scale([q[0], q[1], q[2]].map(f32::from), gain, lift)]
+                } else {
+                    [col, col]
+                };
                 let cov = weight * (0.5 / 255.0);
                 let opaque = p[3] == 255 && q[3] == 255;
                 // glyphs start on whole pixels inside their terminal cell
@@ -375,10 +429,12 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                     let dst = &mut canvas.buf[base..base + span];
                     if opaque {
                         for &(o, a) in at {
+                            let col = cols[(o / (cw * 4)).min(1)];
                             dst[o..o + 4].copy_from_slice(&pixel_bytes(col, a, premul));
                         }
                     } else {
                         for &(o, a) in at {
+                            let col = cols[(o / (cw * 4)).min(1)];
                             dst[o..o + 4].copy_from_slice(&pixel_bytes(col, (f32::from(a) * cov) as u8, premul));
                         }
                     }
@@ -388,7 +444,7 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
                         let (px, py) = (ox + dx, oy + dy);
                         if px < cw && py < ch {
                             let i = (py * cw + px) * 4;
-                            canvas.buf[i..i + 4].copy_from_slice(&pixel_bytes(col, (a * cov) as u8, premul));
+                            canvas.buf[i..i + 4].copy_from_slice(&pixel_bytes(cols[dy.min(1)], (a * cov) as u8, premul));
                         }
                     }
                 }
