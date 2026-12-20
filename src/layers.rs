@@ -21,14 +21,20 @@ pub(crate) const MINI_COLOUR: (f32, f32) = (1.25, 12.0);
 /// fainter than darker ones. There a letter is its ink spread evenly over
 /// its pixels, and no letter is fainter than the one before it: the layer
 /// is the picture, dimmed smoothly towards the dark.
+///
+/// The ink is measured on one size of letter (1 x 2) for every letter row:
+/// in a cell of odd height the two rows are 2 and 3 px tall, and measured
+/// on their own sizes the same letter came out 252 above and 214 below, so
+/// flat areas striped every cell (2 x 5 cells, a picture made 5x finer).
 pub(crate) fn mini_glyphs(w: u32, h: u32, cell_w: u32) -> atlas::Glyphs {
     let glyphs = atlas::glyphs(Atlas::Mini, w, h);
     if cell_w != 2 {
         return glyphs;
     }
+    let reference = atlas::glyphs(Atlas::Mini, 1, 2);
     let mut ink = 0;
-    let even = glyphs.iter().map(|g| {
-        let raw = g.as_raw();
+    let even = glyphs.iter().zip(reference.iter()).map(|(g, r)| {
+        let raw = r.as_raw();
         let mean = raw.iter().map(|&a| u32::from(a)).sum::<u32>() / raw.len().max(1) as u32;
         ink = ink.max(mean);
         image::GrayImage::from_pixel(g.width(), g.height(), image::Luma([ink as u8]))
