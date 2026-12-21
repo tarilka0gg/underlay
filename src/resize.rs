@@ -194,20 +194,27 @@ mod tests {
     #[test]
     fn vectors_and_plain_loop_agree() {
         // the plain loop as written in `plane`, against whatever `plane` uses
-        let (w, h, ow, oh) = (97usize, 13usize, 190usize, 25usize);
-        let src: Vec<u8> = (0..w * h).map(|i| (i * 7919 % 256) as u8).collect();
-        let mut got = vec![0u8; ow * oh];
-        plane(&src, (w, h), &mut got, (ow, oh));
-        for y in 0..oh {
-            let (y0, f) = taps(y, oh, h);
-            let y1 = (y0 + 1).min(h - 1);
-            let f = (f / 2) as i32;
-            for x in 0..ow {
-                let (x0, fx) = taps(x, ow, w);
-                let (x0, fx) = if x0 + 1 >= w { (w - 2, 256) } else { (x0, fx as i32) };
-                let m = |x: usize| i32::from(src[y0 * w + x]) * (128 - f) + i32::from(src[y1 * w + x]) * f;
-                let want = ((m(x0) * (256 - fx) + m(x0 + 1) * fx + 16384) >> 15) as u8;
-                assert_eq!(got[y * ow + x], want, "{x},{y}");
+        let mut sizes = vec![(97usize, 13usize, 190usize, 25usize)];
+        for w in [2, 3, 7, 8, 9, 31] {
+            for ow in [1, 2, 3, 4, 5, 8, 11, 15, 16, 17, 33, 100] {
+                sizes.push((w, 3, ow, 4));
+            }
+        }
+        for (w, h, ow, oh) in sizes {
+            let src: Vec<u8> = (0..w * h).map(|i| (i * 7919 % 256) as u8).collect();
+            let mut got = vec![0u8; ow * oh];
+            plane(&src, (w, h), &mut got, (ow, oh));
+            for y in 0..oh {
+                let (y0, f) = taps(y, oh, h);
+                let y1 = (y0 + 1).min(h - 1);
+                let f = (f / 2) as i32;
+                for x in 0..ow {
+                    let (x0, fx) = taps(x, ow, w);
+                    let (x0, fx) = if x0 + 1 >= w { (w - 2, 256) } else { (x0, fx as i32) };
+                    let m = |x: usize| i32::from(src[y0 * w + x]) * (128 - f) + i32::from(src[y1 * w + x]) * f;
+                    let want = ((m(x0) * (256 - fx) + m(x0 + 1) * fx + 16384) >> 15) as u8;
+                    assert_eq!(got[y * ow + x], want, "{w}x{h} -> {ow}x{oh}: {x},{y}");
+                }
             }
         }
     }
