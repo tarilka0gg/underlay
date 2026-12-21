@@ -37,13 +37,27 @@ It started in [mcli](https://github.com/tarilka0gg/mcli), whose cover art uses i
 | `hybrid` | two colours per cell with a Braille mask | - |
 | `half` | half blocks `▀` | - |
 
-Layered styles need a terminal with kitty graphics (kitty, Ghostty, WezTerm, Konsole).
+Layered styles need a terminal with kitty graphics (kitty, Ghostty, WezTerm, Konsole, [underterm](https://github.com/tarilka0gg/underterm)).
 Elsewhere each one falls back to the nearest text style (`Style::fallback`).
 
 ## Viewer
 
+For Linux x86_64 there is an archive with the viewer on the [releases page](https://github.com/tarilka0gg/underlay/releases/latest); it needs glibc 2.35 or newer and nothing else:
+
+```sh
+tar xf underlay-0.2.0-linux-x86_64.tar.xz
+underlay-0.2.0-linux-x86_64/install.sh      # into ~/.local/bin
+```
+
+Or build it with Cargo:
+
 ```sh
 cargo install --git https://github.com/tarilka0gg/underlay
+```
+
+Then:
+
+```sh
 underlay picture.png
 underlay --style edge-braille clip.gif
 underlay movie.mkv          # video needs ffmpeg and ffprobe
@@ -72,6 +86,13 @@ Shared memory replaces the zlib column with a copy of the pixels. In Ghostty,
 `--demo` in over-mini runs at its 60 fps cap (58-61 measured) at 4.9 ms per frame.
 
 ## Library
+
+underlay is not on crates.io; take it from git, at a release tag:
+
+```toml
+[dependencies]
+underlay = { git = "https://github.com/tarilka0gg/underlay", tag = "v0.2.0" }
+```
 
 ```rust
 use underlay::kitty::{Kitty, Transfer};
