@@ -467,6 +467,8 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
         term::restore(&saved);
         eprintln!("{info}");
     }));
+    // pictures of viewers that were killed
+    underlay::kitty::remove_stale();
     let _screen = term::Screen::enter()?;
     let caps = term::probe(Duration::from_secs(1));
     let transfer = match (args.transfer, caps.transfer()) {
@@ -481,6 +483,9 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
     let mut paused = false;
     let (start, mut paused_at, mut paused_for) = (Instant::now(), None::<Instant>, Duration::ZERO);
     let mut last: Option<(u64, term::Size, Style)> = None;
+    let (mut cost, mut last_status) = (Duration::ZERO, String::new());
+    // the terminal's own answer is the best cell size until the font changes
+    let first_cell = term::size()?.cell;
     let mut had_layer = false;
     let (mut shown, mut fps, mut second) = (0u32, 0u32, Instant::now());
     let mut stdout = io::stdout().lock();
@@ -495,19 +500,30 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
         let t = paused_at.unwrap_or(tick).duration_since(start) - paused_for;
         let (picture, id) = source.frame(t, paused);
         let state = (id, size, effective);
-        if last != Some(state) && size.cols > 0 && size.rows > 1 {
+        let mut out = Vec::new();
+        let visible = size.cols > 0 && size.rows > 1;
+        if last != Some(state) && visible {
             last = Some(state);
-            let cell = caps.cell.or(size.cell).unwrap_or((8, 16));
+            last_status.clear();
+            let asked = caps.cell.filter(|_| size.cell == first_cell);
+            let cell = asked.or(size.cell).or(caps.cell).unwrap_or((8, 16));
             // art on all rows but the last, which holds the status line (and keeps
             // the image off the bottom row, where Ghostty drops images under text)
             let options = Options::new(size.cols, size.rows - 1, cell);
             let began = Instant::now();
             let frame = render(&picture, effective, &options);
-            let mut out = Vec::with_capacity(256 * 1024);
+            out.reserve(256 * 1024);
             out.extend_from_slice(b"\x1b[?2026h");
             match (&frame.layer, &mut kitty) {
                 (Some(layer), Some(kitty)) => {
-                    kitty.place(&mut out, layer, 0, 0, frame.cols, frame.layer_rows, true)?;
+                    let (cols, rows) = (frame.cols, frame.layer_rows);
+                    let mut placed = kitty.place(&mut out, layer, 0, 0, cols, rows, true);
+                    if placed.is_err() && kitty.transfer == Transfer::Shared {
+                        // shared memory is full or gone: through the terminal then
+                        kitty.transfer = Transfer::Zlib;
+                        placed = kitty.place(&mut out, layer, 0, 0, cols, rows, true);
+                    }
+                    placed?;
                     had_layer = true;
                 }
                 (_, Some(kitty)) if had_layer => {
@@ -517,7 +533,10 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
                 _ => {}
             }
             frame.write_text(&mut out, 0, 0);
-            let cost = began.elapsed();
+            cost = began.elapsed();
+            shown += 1;
+        }
+        if visible {
             let transfer = kitty
                 .as_ref()
                 .map_or("no kitty graphics", |k| k.transfer.name());
@@ -538,19 +557,23 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
             if status.chars().count() > width {
                 status = status.chars().take(width).collect();
             }
-            let _ = write!(out, "\x1b[{};1H\x1b[0;7m{status}\x1b[0m\x1b[K", size.rows);
-            out.extend_from_slice(b"\x1b[?2026l");
+            // a still picture costs nothing once shown: only news are written
+            if status != last_status {
+                let _ = write!(out, "\x1b[{};1H\x1b[0;7m{status}\x1b[0m\x1b[K", size.rows);
+                last_status = status;
+            }
+            if out.starts_with(b"\x1b[?2026h") {
+                out.extend_from_slice(b"\x1b[?2026l");
+            }
+        }
+        if !out.is_empty() {
             stdout.write_all(&out)?;
             stdout.flush()?;
-            shown += 1;
         }
         if second.elapsed() >= Duration::from_secs(1) {
             fps = shown;
             shown = 0;
             second = Instant::now();
-            if !source.is_moving() || paused {
-                last = None; // refresh the status line
-            }
         }
         let wait = if source.is_moving() && !paused {
             (Duration::from_secs(1) / fps_cap).saturating_sub(tick.elapsed())
