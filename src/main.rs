@@ -1,6 +1,8 @@
 //! `underlay`: show images, GIFs and video in the terminal in two layers.
 
-use image::{AnimationDecoder, ImageFormat, ImageReader, RgbaImage};
+use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+use image::metadata::Orientation;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -112,6 +114,9 @@ fn parse_args() -> Result<Args, String> {
 
 // ---------------------------------------------------------------- sources
 
+/// Bytes of decoded animation frames to hold; longer ones go to ffmpeg.
+const MAX_ANIMATION: usize = 256 << 20;
+
 /// Moving pictures hand out a counter that changes with every new frame.
 enum Source {
     Still(Arc<RgbaImage>),
@@ -125,39 +130,66 @@ enum Source {
 
 impl Source {
     fn open(path: &Path) -> Result<Source, String> {
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
         let reader = ImageReader::open(path)
             .and_then(|r| r.with_guessed_format())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        match reader.format() {
-            Some(ImageFormat::Gif) => {
-                let file =
-                    io::BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
-                let decoder =
-                    image::codecs::gif::GifDecoder::new(file).map_err(|e| e.to_string())?;
-                let frames: Vec<_> = decoder
-                    .into_frames()
-                    .collect_frames()
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|f| {
-                        let (n, d) = f.delay().numer_denom_ms();
-                        let delay = Duration::from_millis(u64::from(n / d.max(1)).max(20));
-                        (Arc::new(f.into_buffer()), delay)
-                    })
-                    .collect();
-                if frames.len() == 1 {
-                    return Ok(Source::Still(frames.into_iter().next().unwrap().0));
-                }
-                let total = frames.iter().map(|f| f.1).sum();
-                Ok(Source::Animation { frames, total })
+            .map_err(|e| failed(&e))?;
+        let file = || std::fs::File::open(path).map(io::BufReader::new).map_err(|e| failed(&e));
+        let frames = match reader.format() {
+            None => return Video::open(path).map(Source::Video),
+            Some(ImageFormat::Gif) => Some(GifDecoder::new(file()?).map_err(|e| failed(&e))?.into_frames()),
+            Some(ImageFormat::WebP) => {
+                let decoder = WebPDecoder::new(file()?).map_err(|e| failed(&e))?;
+                decoder.has_animation().then(|| decoder.into_frames())
             }
-            Some(_) => Ok(Source::Still(Arc::new(
-                reader
-                    .decode()
-                    .map_err(|e| format!("{}: {e}", path.display()))?
-                    .to_rgba8(),
-            ))),
-            None => Video::open(path).map(Source::Video),
+            Some(ImageFormat::Png) => {
+                let decoder = PngDecoder::new(file()?).map_err(|e| failed(&e))?;
+                match decoder.is_apng() {
+                    Ok(true) => Some(decoder.apng().map_err(|e| failed(&e))?.into_frames()),
+                    _ => None,
+                }
+            }
+            Some(_) => None,
+        };
+        let Some(frames) = frames else {
+            // photos say in their EXIF data which way is up
+            let mut decoder = reader.into_decoder().map_err(|e| failed(&e))?;
+            let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            let mut image = DynamicImage::from_decoder(decoder).map_err(|e| failed(&e))?;
+            image.apply_orientation(turn);
+            return Ok(Source::Still(Arc::new(image.to_rgba8())));
+        };
+        let (mut kept, mut bytes) = (Vec::new(), 0);
+        for frame in frames {
+            let frame = match frame {
+                Ok(frame) => frame,
+                // cut short: what is there
+                Err(_) if !kept.is_empty() => break,
+                Err(e) => return Err(failed(&e)),
+            };
+            let (n, d) = frame.delay().numer_denom_ms();
+            // as browsers do: next to no delay means none was given
+            let delay = match n / d.max(1) {
+                0..=10 => 100,
+                ms => u64::from(ms.max(20)),
+            };
+            let image = frame.into_buffer();
+            bytes += image.as_raw().len();
+            kept.push((Arc::new(image), Duration::from_millis(delay)));
+            // too long to hold in memory: ffmpeg plays it, where there is one
+            if bytes > MAX_ANIMATION
+                && let Ok(video) = Video::open(path)
+            {
+                return Ok(Source::Video(video));
+            }
+        }
+        match kept.len() {
+            0 => Err(failed(&"no picture in it")),
+            1 => Ok(Source::Still(kept.remove(0).0)),
+            _ => Ok(Source::Animation {
+                total: kept.iter().map(|f| f.1).sum(),
+                frames: kept,
+            }),
         }
     }
 
@@ -189,29 +221,56 @@ impl Source {
     }
 }
 
-/// ffmpeg decodes at the video's own pace (`-re`); the viewer shows the newest frame.
+/// ffmpeg gives the frames at the video's own pace and starts over at its end;
+/// the viewer shows the newest one. (The `realtime` filter paces them: with
+/// `-re` the last frames of every round came at once, then none for 0.7 s.)
 struct Video {
-    path: PathBuf,
+    path: std::ffi::OsString,
     size: (u32, u32),
+    loops: bool,
     child: Option<Child>,
     shared: Arc<Mutex<(Arc<RgbaImage>, u64)>>,
+    /// Frames shown when the running ffmpeg was started.
+    before: u64,
     paused: bool,
+}
+
+/// Size to decode a video at, and its length in seconds, from ffprobe's
+/// `key=value` lines: no larger than needed, as it is meant to be seen
+/// (phones store the turn beside the picture, and pixels may not be square),
+/// even for the scaler.
+fn video_size(probe: &str) -> Option<((u32, u32), f32)> {
+    let value = |key: &str| probe.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='));
+    let mut w: f32 = value("width")?.parse().ok().filter(|w| *w > 0.0)?;
+    let mut h: f32 = value("height")?.parse().ok().filter(|h| *h > 0.0)?;
+    if let Some((a, b)) = value("sample_aspect_ratio").and_then(|v| v.split_once(':'))
+        && let (Ok(a), Ok(b)) = (a.parse::<f32>(), b.parse::<f32>())
+        && a > 0.0
+        && b > 0.0
+    {
+        w *= a / b;
+    }
+    let turn: f32 = value("rotation").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    if (turn / 90.0).round() as i32 % 2 != 0 {
+        (w, h) = (h, w);
+    }
+    let scale = (960.0 / w).min(1.0);
+    let even = |v: f32| ((v * scale) as u32 / 2 * 2).max(2);
+    let seconds = value("duration").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    Some(((even(w), even(h)), seconds))
 }
 
 impl Video {
     fn open(path: &Path) -> Result<Video, String> {
+        // "file:" so a colon in the name is no protocol
+        let mut name = std::ffi::OsString::from("file:");
+        name.push(path);
         let probe = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                "stream=width,height",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(path)
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .arg("stream=width,height,sample_aspect_ratio:stream_side_data=rotation:format=duration")
+            .args(["-of", "default=noprint_wrappers=1"])
+            .arg(&name)
+            .stdin(Stdio::null())
             .output()
             .map_err(|e| {
                 format!(
@@ -219,48 +278,31 @@ impl Video {
                     path.display()
                 )
             })?;
-        let text = String::from_utf8_lossy(&probe.stdout);
-        let (w, h) = text
-            .lines()
-            .next()
-            .and_then(|l| l.split_once(','))
-            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
-            .ok_or(format!(
-                "{}: no picture or video stream found",
-                path.display()
-            ))?;
-        // decode no larger than needed; even sizes for the scaler
-        let scale = (960.0 / w.max(1) as f32).min(1.0);
-        let size = (
-            ((w as f32 * scale) as u32 / 2 * 2).max(2),
-            ((h as f32 * scale) as u32 / 2 * 2).max(2),
-        );
+        let (size, seconds) = video_size(&String::from_utf8_lossy(&probe.stdout))
+            .ok_or(format!("{}: no picture or video stream found", path.display()))?;
         let mut video = Video {
-            path: path.to_owned(),
+            path: name,
             size,
+            // (a cover in a music file is one frame: nothing to loop)
+            loops: seconds > 0.2,
             child: None,
             shared: Arc::new(Mutex::new((Arc::new(RgbaImage::new(size.0, size.1)), 0))),
+            before: 0,
             paused: false,
         };
         video.start()?;
+        video.wait_first().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(video)
     }
 
     fn start(&mut self) -> Result<(), String> {
         let (w, h) = self.size;
         let mut child = Command::new("ffmpeg")
-            .args(["-v", "error", "-nostdin", "-re", "-i"])
+            .args(["-v", "error", "-nostdin"])
+            .args(["-stream_loop", if self.loops { "-1" } else { "0" }, "-i"])
             .arg(&self.path)
-            .args([
-                "-an",
-                "-vf",
-                &format!("scale={w}:{h}"),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-",
-            ])
+            .args(["-map", "0:v:0", "-vf", &format!("scale={w}:{h},realtime")])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -268,10 +310,13 @@ impl Video {
             .map_err(|e| format!("ffmpeg: {e}"))?;
         let mut stdout = child.stdout.take().expect("piped stdout");
         let shared = Arc::clone(&self.shared);
+        self.before = shared.lock().unwrap_or_else(|e| e.into_inner()).1;
         std::thread::spawn(move || {
-            let mut buf = vec![0u8; (w * h * 4) as usize];
-            while stdout.read_exact(&mut buf).is_ok() {
-                let image = RgbaImage::from_raw(w, h, buf.clone()).expect("frame size");
+            loop {
+                let mut image = RgbaImage::new(w, h);
+                if stdout.read_exact(&mut image).is_err() {
+                    break;
+                }
                 let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
                 slot.1 += 1;
                 slot.0 = Arc::new(image);
@@ -279,6 +324,22 @@ impl Video {
         });
         self.child = Some(child);
         Ok(())
+    }
+
+    /// Wait for the first frame: an error once ffmpeg ends or time runs out
+    /// without any.
+    fn wait_first(&mut self) -> Result<(), String> {
+        let began = Instant::now();
+        loop {
+            let ended = self.child.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+            std::thread::sleep(Duration::from_millis(5));
+            if self.shared.lock().unwrap_or_else(|e| e.into_inner()).1 > 0 {
+                return Ok(());
+            }
+            if ended || began.elapsed() > Duration::from_secs(10) {
+                return Err("ffmpeg could not decode this video".into());
+            }
+        }
     }
 
     fn signal(&self, stop: bool) {
@@ -299,14 +360,14 @@ impl Video {
             self.paused = paused;
             self.signal(paused);
         }
-        // loop at the end
-        if let Some(child) = &mut self.child
-            && let Ok(Some(_)) = child.try_wait()
-        {
+        let ended = self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+        let (image, frames) = self.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // a file ffmpeg cannot loop itself; but one that gave a single frame,
+        // or none, would only start ffmpeg over and over
+        if ended && frames > self.before + 1 {
             let _ = self.start();
         }
-        let slot = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        (Arc::clone(&slot.0), slot.1)
+        (image, frames)
     }
 }
 
@@ -599,5 +660,24 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
             }
             last = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn videos_are_sized_as_they_are_meant_to_be_seen() {
+        let size = |probe: &str| video_size(probe).map(|v| v.0);
+        assert_eq!(video_size("width=640\nheight=360\nsample_aspect_ratio=1:1\nduration=2.5\n"), Some(((640, 360), 2.5)));
+        assert_eq!(video_size("width=1921\nheight=1081\nsample_aspect_ratio=N/A\nduration=N/A\n"), Some(((960, 540), 0.0)));
+        // a phone's portrait video, stored lying
+        assert_eq!(size("width=640\nheight=360\nrotation=-90\n"), Some((360, 640)));
+        assert_eq!(size("width=640\nheight=360\nrotation=180\n"), Some((640, 360)));
+        // PAL widescreen
+        assert_eq!(size("width=720\nheight=576\nsample_aspect_ratio=64:45\n"), Some((960, 540)));
+        assert_eq!(size(""), None);
+        assert_eq!(size("width=0\nheight=0\n"), None);
     }
 }
