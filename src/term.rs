@@ -140,6 +140,18 @@ pub fn probe(timeout: Duration) -> Caps {
     parse(&replies).0
 }
 
+/// [`probe`] for a program that stays in the shell's screen: raw mode only
+/// for the time of the questions.
+pub fn probe_inline(timeout: Duration) -> io::Result<Caps> {
+    let saved = saved_mode()?;
+    let mut raw = saved.clone();
+    raw.make_raw();
+    termios::tcsetattr(io::stdin(), OptionalActions::Drain, &raw)?;
+    let caps = probe(timeout);
+    termios::tcsetattr(io::stdin(), OptionalActions::Drain, &saved)?;
+    Ok(caps)
+}
+
 /// Read stdin into `bytes` until `done` says so or the time is up.
 fn read_until(timeout: Duration, bytes: &mut Vec<u8>, done: impl Fn(&[u8]) -> bool) {
     let deadline = Instant::now() + timeout;

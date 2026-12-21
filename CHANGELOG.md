@@ -3,6 +3,34 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- `underlay --print`: a picture between the lines of a shell, or as text into a
+  file. In the library: `Kitty::place_here`, `Frame::write_lines` and
+  `term::probe_inline`.
+- The viewer takes several files (up and down), and plays animated PNG and WebP.
+
+### Changed
+- The viewer sends a still picture once, not every second, and follows a change
+  of the font size.
+- Drawing into shared memory costs less (12 MB picture: 0.7 ms), and after a
+  window grows the drawing buffers are reused again.
+- The probe returns as soon as everything is answered, 60 ms sooner.
+
+### Fixed
+- A full `/dev/shm` (64 MB in most containers) ended the program with SIGBUS;
+  now it is an error, and the viewer goes on with zlib.
+- Two `Kitty` slots of one id took each other's shared memory, and a name left by
+  a dead process of the same pid made every picture fail.
+- Late graphics replies were read as keys (Esc quit the viewer), other late
+  replies cost the probe its whole timeout, and tmux's pane title was replaced.
+- Transparent pixels darkened the edges of pictures.
+- Photos follow their EXIF turn. Videos with a turn did not open; ones without
+  square pixels were squeezed. Videos loop without a gap, and a file with one
+  frame, or none that decodes, no longer starts ffmpeg over and over.
+- A panic in a drawing job waits for the other threads before it unwinds.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

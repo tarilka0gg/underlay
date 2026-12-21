@@ -35,6 +35,10 @@ impl Transfer {
 /// (12 MB at 2250x1320), held in RAM if the terminal never reads it.
 const KEEP: usize = 3;
 
+/// Where a picture goes: its top-left cell (None: at the cursor), its size in
+/// cells, and whether under the text.
+type Place = (Option<(u16, u16)>, u16, u16, bool);
+
 /// A picture's pixels: given, or drawn by the caller into the buffer.
 enum Source<'a> {
     Bytes(&'a [u8]),
@@ -115,8 +119,14 @@ impl Kitty {
         rows: u16,
         under: bool,
     ) -> io::Result<()> {
-        let at = (col, row, cols, rows, under);
+        let at = (Some((col, row)), cols, rows, under);
         self.send(out, image.dimensions(), at, Source::Bytes(image.as_raw()))
+    }
+
+    /// Like [`Kitty::place`] with the top-left at the cursor, wherever that
+    /// is: for a picture between lines of output, which scrolls with them.
+    pub fn place_here(&mut self, out: &mut Vec<u8>, image: &RgbaImage, cols: u16, rows: u16, under: bool) -> io::Result<()> {
+        self.send(out, image.dimensions(), (None, cols, rows, under), Source::Bytes(image.as_raw()))
     }
 
     /// Like [`Kitty::place`] for a `size` picture that `fill` draws into a
@@ -141,7 +151,7 @@ impl Kitty {
                 f(buf);
             }
         };
-        self.send(out, size, (col, row, cols, rows, under), Source::Fill(&mut once))
+        self.send(out, size, (Some((col, row)), cols, rows, under), Source::Fill(&mut once))
     }
 
     /// Like [`Kitty::place_with`], but `fill` must write every byte: the
@@ -167,7 +177,7 @@ impl Kitty {
                 f(buf);
             }
         };
-        self.send(out, size, (col, row, cols, rows, under), Source::Over(&mut once))
+        self.send(out, size, (Some((col, row)), cols, rows, under), Source::Over(&mut once))
     }
 
     /// The next of [`Ring`]'s buffers drawn by `fill` and linked as `name`.
@@ -195,7 +205,7 @@ impl Kitty {
         slot.link(name)
     }
 
-    fn send(&mut self, out: &mut Vec<u8>, size: (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
+    fn send(&mut self, out: &mut Vec<u8>, size: (u32, u32), at: Place, pixels: Source) -> io::Result<()> {
         // on failure take back the cursor save and move written so far
         let mark = out.len();
         let sent = self.send_at(out, size, at, pixels);
@@ -205,12 +215,15 @@ impl Kitty {
         sent
     }
 
-    fn send_at(&mut self, out: &mut Vec<u8>, (w, h): (u32, u32), at: (u16, u16, u16, u16, bool), pixels: Source) -> io::Result<()> {
-        let (col, row, cols, rows, under) = at;
+    fn send_at(&mut self, out: &mut Vec<u8>, (w, h): (u32, u32), at: Place, pixels: Source) -> io::Result<()> {
+        let (corner, cols, rows, under) = at;
         let len = w as usize * h as usize * 4;
         let id = self.id;
         let z = if under { ",z=-1" } else { "" };
-        write!(out, "\x1b7\x1b[{};{}H", row + 1, col + 1)?;
+        out.extend_from_slice(b"\x1b7");
+        if let Some((col, row)) = corner {
+            write!(out, "\x1b[{};{}H", row + 1, col + 1)?;
+        }
         let q = if self.replies { 0 } else { 2 };
         let f = if self.premultiplied { PREMULTIPLIED } else { 32 };
         let head = format!("a=T,f={f},s={w},v={h},i={id},p={id},c={cols},r={rows},q={q},C=1{z}");
@@ -506,6 +519,13 @@ mod tests {
         let s = text(out);
         assert!(s.contains(",C=1,o=z,m="), "{}", &s[..80]);
         assert!(!s.contains("z=-1"));
+    }
+
+    #[test]
+    fn a_picture_at_the_cursor_moves_nothing() {
+        let mut out = Vec::new();
+        Kitty::new(Transfer::Direct, 5).place_here(&mut out, &RgbaImage::new(1, 1), 3, 2, true).unwrap();
+        assert_eq!(text(out), "\x1b7\x1b_Ga=T,f=32,s=1,v=1,i=5,p=5,c=3,r=2,q=2,C=1,z=-1,m=0;AAAAAA==\x1b\\\x1b8");
     }
 
     #[test]

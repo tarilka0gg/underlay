@@ -16,7 +16,7 @@ size, so the terminal shows it unscaled.
 |---|---|---|
 | ![over-mini](docs/over-mini.png) | ![edge-mini](docs/edge-mini.png) | ![edge-braille](docs/edge-braille.png) |
 
-It is a Rust library and a viewer (`underlay`) for images, animated GIFs and video.
+It is a Rust library and a viewer (`underlay`) for images, animations (GIF, PNG, WebP) and video.
 It started in [mcli](https://github.com/tarilka0gg/mcli), whose cover art uses it.
 
 ## Styles
@@ -60,12 +60,21 @@ Then:
 ```sh
 underlay picture.png
 underlay --style edge-braille clip.gif
+underlay photos/*.jpg       # several files: up and down step through them
 underlay movie.mkv          # video needs ffmpeg and ffprobe
 underlay --demo             # animated test scene
 underlay --list             # all styles
+underlay --print cover.png  # into the shell, between other output, and exit
+underlay --print --style braille --size 60x20 cover.png > art.txt
 ```
 
-Keys: `←` `→` (or Tab) change style, Space pauses, `f` changes the frame cap, `q` quits.
+Keys: `←` `→` (or Tab) change style, `↑` `↓` the file (when several are given), Space
+pauses, `f` changes the frame cap, `q` quits.
+
+`--print` (`-p`) writes the picture as lines, the layer under them, so it scrolls with the
+rest of the output. Into a file or a pipe, and in terminals without kitty graphics, it is
+the nearest text style. `--size` limits it; otherwise it takes what fits the window.
+Animations and videos print their first frame.
 
 At startup the viewer asks the terminal whether it supports kitty graphics, whether it
 can read an image from POSIX shared memory, and its cell size. With shared memory
@@ -114,8 +123,10 @@ If you place the picture yourself (a spinning cover, a 3D view), sample it with
 with `render_samples`; the layer then lines up exactly with your own text.
 
 `Frame` holds the text as cells (character, foreground, background) if you draw it
-with your own TUI library, plus the optional layer image. `underlay::term` (Unix) has
-raw mode, the capability probe and key decoding used by the viewer. Build the library
+with your own TUI library, plus the optional layer image. `Frame::write_lines` and
+`Kitty::place_here` put a picture at the cursor instead of a fixed place on the screen.
+`underlay::term` (Unix) has raw mode, the capability probe and key decoding used by the
+viewer. Build the library
 alone with `default-features = false`.
 
 **Ghostty note:** Ghostty drops an image under the text once it reaches the last screen

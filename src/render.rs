@@ -286,29 +286,45 @@ impl Frame {
     pub fn write_text(&self, out: &mut Vec<u8>, col: u16, row: u16) {
         for r in 0..self.rows {
             let _ = write!(out, "\x1b[{};{}H\x1b[0m", row + r + 1, col + 1);
-            let (mut fg, mut bg) = (None, None);
-            for c in 0..self.cols {
-                let cell = self.cell(c, r);
-                if cell.fg.is_none() && fg.is_some() || cell.bg.is_none() && bg.is_some() {
-                    out.extend_from_slice(b"\x1b[0m");
-                    (fg, bg) = (None, None);
-                }
-                if cell.fg != fg
-                    && let Some([r, g, b]) = cell.fg
-                {
-                    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
-                }
-                if cell.bg != bg
-                    && let Some([r, g, b]) = cell.bg
-                {
-                    let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
-                }
-                (fg, bg) = (cell.fg, cell.bg);
-                let mut utf8 = [0; 4];
-                out.extend_from_slice(cell.ch.encode_utf8(&mut utf8).as_bytes());
-            }
+            self.write_row(out, r, self.cols);
         }
         out.extend_from_slice(b"\x1b[0m");
+    }
+
+    /// Append the text as lines of output, each ended by a newline: from the
+    /// start of the cursor's line, or into a file. Blank cells at the end of a
+    /// line are left out.
+    pub fn write_lines(&self, out: &mut Vec<u8>) {
+        for r in 0..self.rows {
+            let end = (0..self.cols).rev().find(|&c| self.cell(c, r) != Cell::BLANK).map_or(0, |c| c + 1);
+            self.write_row(out, r, end);
+            out.extend_from_slice(if end > 0 { b"\x1b[0m\n" } else { b"\n" });
+        }
+    }
+
+    /// The first `cols` cells of row `r`, from uncoloured text on.
+    fn write_row(&self, out: &mut Vec<u8>, r: u16, cols: u16) {
+        let (mut fg, mut bg) = (None, None);
+        for c in 0..cols {
+            let cell = self.cell(c, r);
+            if cell.fg.is_none() && fg.is_some() || cell.bg.is_none() && bg.is_some() {
+                out.extend_from_slice(b"\x1b[0m");
+                (fg, bg) = (None, None);
+            }
+            if cell.fg != fg
+                && let Some([r, g, b]) = cell.fg
+            {
+                let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
+            }
+            if cell.bg != bg
+                && let Some([r, g, b]) = cell.bg
+            {
+                let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
+            }
+            (fg, bg) = (cell.fg, cell.bg);
+            let mut utf8 = [0; 4];
+            out.extend_from_slice(cell.ch.encode_utf8(&mut utf8).as_bytes());
+        }
     }
 }
 
@@ -401,6 +417,13 @@ mod tests {
             text,
             "\x1b[3;5H\x1b[0m\x1b[38;2;1;2;3mab\x1b[0m \
              \x1b[4;5H\x1b[0m\x1b[38;2;9;9;9m\x1b[48;2;0;0;0m▀\x1b[0m \x1b[38;2;4;5;6mc\x1b[0m"
+        );
+        let mut out = Vec::new();
+        frame.write_lines(&mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\x1b[38;2;1;2;3mab\x1b[0m\n\
+             \x1b[38;2;9;9;9m\x1b[48;2;0;0;0m▀\x1b[0m \x1b[38;2;4;5;6mc\x1b[0m\n"
         );
     }
 

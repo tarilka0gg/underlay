@@ -13,31 +13,34 @@ use underlay::{Options, Style, render};
 
 const HELP: &str = "underlay - terminal pictures in two layers: letters on top, an image under them
 
-usage: underlay [options] FILE      image, animated GIF, or video (needs ffmpeg)
+usage: underlay [options] FILE...   images, animations, or video (needs ffmpeg)
+       underlay --print FILE...     into the shell, like cat; or as text into a file
        underlay [options] --demo    animated test scene
        underlay --bench [N] [--size COLSxROWS] [--cell WxH] [FILE]
 
 options:
   -s, --style NAME      start style (see --list); default over-mini
   -t, --transfer KIND   shm, zlib or direct (default: shm when the terminal can, else zlib)
+  -p, --print           print the picture and exit (--size COLSxROWS: at most this big)
       --fps N           frame cap for video and the demo (default 60)
       --list            list the styles
   -h, --help
 
-keys: left/right or tab  style    space  pause    f  fps cap    q  quit
+keys: left/right or tab  style    up/down  file    space  pause    f  fps cap    q  quit
 
 Layered styles need kitty graphics (kitty, Ghostty, WezTerm, Konsole); elsewhere
 they fall back to the nearest text style.";
 
 struct Args {
-    file: Option<PathBuf>,
+    files: Vec<PathBuf>,
     demo: bool,
+    print: bool,
     style: Style,
     transfer: Option<Transfer>,
     fps: u32,
     bench: Option<usize>,
-    size: (u16, u16),
-    cell: (u16, u16),
+    size: Option<(u16, u16)>,
+    cell: Option<(u16, u16)>,
 }
 
 fn pair(text: &str) -> Option<(u16, u16)> {
@@ -45,33 +48,40 @@ fn pair(text: &str) -> Option<(u16, u16)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
+/// Print to stdout; a reader that stopped early (`| head`) is no error.
+fn say(text: &str) {
+    let _ = io::stdout().write_all(text.as_bytes());
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        file: None,
+        files: Vec::new(),
         demo: false,
+        print: false,
         style: Style::OverMini,
         transfer: None,
         fps: 60,
         bench: None,
-        size: (100, 50),
-        cell: (10, 20),
+        size: None,
+        cell: None,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("{HELP}");
+                say(&format!("{HELP}\n"));
                 std::process::exit(0);
             }
             "--list" => {
                 for style in Style::ALL {
                     let layer = if style.has_layer() { "layer" } else { "text " };
-                    println!("{:16} {layer}  {}", style.name(), style.description());
+                    say(&format!("{:16} {layer}  {}\n", style.name(), style.description()));
                 }
                 std::process::exit(0);
             }
             "--demo" => args.demo = true,
+            "-p" | "--print" => args.print = true,
             "-s" | "--style" => {
                 let name = value("--style")?;
                 args.style =
@@ -99,13 +109,13 @@ fn parse_args() -> Result<Args, String> {
                     None => 30,
                 })
             }
-            "--size" => args.size = pair(&value("--size")?).ok_or("--size wants COLSxROWS")?,
-            "--cell" => args.cell = pair(&value("--cell")?).ok_or("--cell wants WxH")?,
+            "--size" => args.size = Some(pair(&value("--size")?).ok_or("--size wants COLSxROWS")?),
+            "--cell" => args.cell = Some(pair(&value("--cell")?).ok_or("--cell wants WxH")?),
             _ if arg.starts_with('-') && arg != "-" => return Err(format!("unknown option {arg}")),
-            _ => args.file = Some(PathBuf::from(arg)),
+            _ => args.files.push(PathBuf::from(arg)),
         }
     }
-    if args.file.is_none() && !args.demo && args.bench.is_none() {
+    if args.files.is_empty() && !args.demo && args.bench.is_none() {
         return Err("give a FILE or --demo (see --help)".into());
     }
     args.fps = args.fps.max(1);
@@ -421,20 +431,21 @@ fn demo_scene(w: u32, h: u32, t: f32) -> RgbaImage {
 // ---------------------------------------------------------------- bench
 
 fn bench(args: &Args, n: usize) -> Result<(), String> {
-    let picture = match &args.file {
+    let picture = match args.files.first() {
         Some(path) => Source::open(path)?.frame(Duration::ZERO, false).0,
         None => Arc::new(demo_scene(480, 360, 1.0)),
     };
-    let (cols, rows) = args.size;
+    let (cols, rows) = args.size.unwrap_or((100, 50));
+    let cell = args.cell.unwrap_or((10, 20));
     println!(
         "{cols}x{rows} cells of {}x{} px, {n} frames per style (ms per frame)",
-        args.cell.0, args.cell.1
+        cell.0, cell.1
     );
     println!(
         "{:16} {:>7} {:>7} {:>7} {:>9}",
         "style", "render", "zlib", "direct", "zlib KB"
     );
-    let options = Options::new(cols, rows, args.cell);
+    let options = Options::new(cols, rows, cell);
     for style in Style::ALL {
         let (mut t_render, mut t_zlib, mut t_direct, mut bytes) = (0.0, 0.0, 0.0, 0);
         for _ in 0..n {
@@ -500,22 +511,86 @@ fn main() {
         }
         return;
     }
-    let source = if args.demo {
-        Ok(Source::Demo)
+    let shown = if args.print {
+        print(&args)
     } else {
-        Source::open(args.file.as_deref().unwrap())
+        let source = match args.files.first() {
+            Some(path) if !args.demo => Source::open(path),
+            _ => Ok(Source::Demo),
+        };
+        source.and_then(|source| view(&args, source).map_err(|e| e.to_string()))
     };
-    let source = match source {
-        Ok(source) => source,
-        Err(message) => {
-            eprintln!("underlay: {message}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(error) = view(&args, source) {
-        eprintln!("underlay: {error}");
+    if let Err(message) = shown {
+        eprintln!("underlay: {message}");
         std::process::exit(1);
     }
+}
+
+/// The cells a `picture` takes when made as big as fits in `most` cells.
+fn grid(picture: (u32, u32), most: (u16, u16), cell: (u16, u16)) -> (u16, u16) {
+    let (pw, ph) = (picture.0.max(1) as f32, picture.1.max(1) as f32);
+    let (cw, ch) = (f32::from(cell.0.max(1)), f32::from(cell.1.max(1)));
+    let scale = (f32::from(most.0) * cw / pw).min(f32::from(most.1) * ch / ph);
+    let cells = |pixels: f32, most: u16| ((pixels - 0.01).ceil() as u16).clamp(1, most.max(1));
+    (cells(pw * scale / cw, most.0), cells(ph * scale / ch, most.1))
+}
+
+/// `--print`: each picture as lines of output, its layer placed under them.
+fn print(args: &Args) -> Result<(), String> {
+    use underlay::term;
+    let tty = rustix::termios::isatty(io::stdout());
+    let size = if tty { term::size().ok() } else { None };
+    let caps = if tty && rustix::termios::isatty(io::stdin()) {
+        term::probe_inline(Duration::from_secs(1)).unwrap_or_default()
+    } else {
+        term::Caps::default()
+    };
+    // not through shared memory: this program is gone, and its memory with
+    // it, before the terminal has read the picture
+    let transfer = match args.transfer {
+        Some(wanted) if wanted != Transfer::Shared => caps.kitty.then_some(wanted),
+        _ => caps.kitty.then_some(Transfer::Zlib),
+    };
+    let style = if transfer.is_some() { args.style } else { args.style.fallback() };
+    let cell = args.cell.or(caps.cell).or(size.and_then(|s| s.cell)).unwrap_or((10, 20));
+    // two lines left for the prompt
+    let most = args.size.or(size.filter(|s| s.cols > 0).map(|s| (s.cols, s.rows.saturating_sub(2)))).unwrap_or((80, 24));
+    // a picture of an id already on the screen would take its place; 24 bits,
+    // as underterm keeps no more of a placement's id
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let id = (now.as_micros() as u32 & 0x7fff) << 8 | 0x80_0000;
+    let mut failed = None;
+    let demo = args.demo.then(|| Ok(Source::Demo));
+    for (i, source) in demo.into_iter().chain(args.files.iter().map(|f| Source::open(f))).enumerate() {
+        let picture = match source {
+            Ok(mut source) => source.frame(Duration::ZERO, false).0,
+            Err(message) => {
+                // the others still, as cat does
+                if let Some(earlier) = failed.replace(message) {
+                    eprintln!("underlay: {earlier}");
+                }
+                continue;
+            }
+        };
+        let (cols, rows) = grid(picture.dimensions(), most, cell);
+        let frame = render(&picture, style, &Options::new(cols, rows, cell));
+        let mut out = Vec::new();
+        frame.write_lines(&mut out);
+        if let (Some(layer), Some(transfer)) = (&frame.layer, transfer) {
+            // the lines are there and have scrolled: back up to the first
+            let _ = write!(out, "\x1b[{rows}A");
+            Kitty::new(transfer, id + i as u32)
+                .place_here(&mut out, layer, cols, frame.layer_rows, true)
+                .map_err(|e| e.to_string())?;
+            let _ = write!(out, "\x1b[{rows}B");
+        }
+        let mut stdout = io::stdout().lock();
+        match stdout.write_all(&out).and_then(|_| stdout.flush()) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            done => done.map_err(|e| e.to_string())?,
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 fn view(args: &Args, mut source: Source) -> io::Result<()> {
@@ -542,8 +617,10 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
     let mut style = args.style;
     let mut fps_cap = args.fps;
     let mut paused = false;
-    let (start, mut paused_at, mut paused_for) = (Instant::now(), None::<Instant>, Duration::ZERO);
+    let (mut start, mut paused_at, mut paused_for) = (Instant::now(), None::<Instant>, Duration::ZERO);
     let mut last: Option<(u64, term::Size, Style)> = None;
+    // which of several files is shown, and why the last one asked for is not
+    let (mut file, mut problem) = (0, None::<String>);
     let (mut cost, mut last_status) = (Duration::ZERO, String::new());
     // the terminal's own answer is the best cell size until the font changes
     let first_cell = term::size()?.cell;
@@ -614,6 +691,15 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
                 transfer,
                 fps_cap,
             );
+            if args.files.len() > 1 && !args.demo {
+                let name = args.files[file].file_name().unwrap_or_default().to_string_lossy();
+                status = format!(" ↑/↓ {}/{} {name} │{status}", file + 1, args.files.len());
+            }
+            if let Some(problem) = &problem {
+                status = format!(" {problem} │{status}");
+            }
+            // (a file name may hold anything, escape codes too)
+            let mut status = status.replace(char::is_control, "?");
             let width = usize::from(size.cols);
             if status.chars().count() > width {
                 status = status.chars().take(width).collect();
@@ -655,6 +741,15 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
                         None => paused_at = Some(Instant::now()),
                     }
                 }
+                Key::Up | Key::Down if args.files.len() > 1 && !args.demo => {
+                    let n = args.files.len();
+                    file = (file + if key == Key::Down { 1 } else { n - 1 }) % n;
+                    match Source::open(&args.files[file]) {
+                        Ok(next) => (source, problem) = (next, None),
+                        Err(message) => problem = Some(message),
+                    }
+                    (start, paused, paused_at, paused_for) = (Instant::now(), false, None, Duration::ZERO);
+                }
                 Key::Char('f') => fps_cap = if fps_cap >= 120 { 15 } else { fps_cap * 2 },
                 _ => {}
             }
@@ -666,6 +761,15 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_printed_picture_takes_the_cells_it_covers() {
+        assert_eq!(grid((640, 360), (100, 38), (10, 20)), (100, 29));
+        assert_eq!(grid((360, 640), (100, 38), (10, 20)), (43, 38));
+        assert_eq!(grid((200, 200), (80, 24), (10, 20)), (48, 24));
+        assert_eq!(grid((5000, 1), (80, 24), (10, 20)), (80, 1));
+        assert_eq!(grid((0, 0), (0, 0), (0, 0)), (1, 1));
+    }
 
     #[test]
     fn videos_are_sized_as_they_are_meant_to_be_seen() {
