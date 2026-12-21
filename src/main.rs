@@ -468,7 +468,7 @@ fn view(args: &Args, mut source: Source) -> io::Result<()> {
         eprintln!("{info}");
     }));
     let _screen = term::Screen::enter()?;
-    let caps = term::probe(Duration::from_millis(400));
+    let caps = term::probe(Duration::from_secs(1));
     let transfer = match (args.transfer, caps.transfer()) {
         (Some(Transfer::Shared), _) if !caps.shared_memory => caps.transfer(),
         (Some(wanted), Some(_)) => Some(wanted),
