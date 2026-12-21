@@ -37,7 +37,6 @@ impl Fit {
 pub struct Samples {
     pub(crate) width: usize,
     pub(crate) height: usize,
-    /// sRGB, 0..255.
     /// sRGB and coverage (0 outside the picture, the picture's own alpha
     /// inside), 0..255: 4 bytes a sample, where f32s took 16.
     pub(crate) px: Vec<[u8; 4]>,
@@ -108,6 +107,29 @@ pub fn resize(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     if (width, height) == picture.dimensions() {
         return picture.clone();
     }
+    // the colour under a transparent pixel (black, mostly) is not part of the
+    // picture: averaged in as it is, it draws a dark line around a logo
+    if picture.pixels().any(|p| p[3] != 255) {
+        let mut weighed = picture.clone();
+        for p in weighed.pixels_mut() {
+            let a = u32::from(p[3]);
+            for c in &mut p.0[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        let mut small = scale(&weighed, width, height);
+        for p in small.pixels_mut().filter(|p| p[3] > 0) {
+            let a = u32::from(p[3]);
+            for c in &mut p.0[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+        return small;
+    }
+    scale(picture, width, height)
+}
+
+fn scale(picture: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     if picture.width() >= width * 2 && picture.height() >= height * 2 {
         imageops::thumbnail(picture, width, height)
     } else {
@@ -337,6 +359,24 @@ impl Samples {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_pixels_do_not_darken_the_edge() {
+        // a white disc on nothing (black, alpha 0), as most logos are stored
+        for (from, to) in [(400, 40), (60, 40), (20, 40)] {
+            let logo = RgbaImage::from_fn(from, from, |x, y| {
+                let (r, m) = (from as f32 * 0.4, from as f32 / 2.0);
+                let inside = (x as f32 - m).hypot(y as f32 - m) < r;
+                image::Rgba(if inside { [255; 4] } else { [0; 4] })
+            });
+            let small = resize(&logo, to, to);
+            let edge = small.pixels().filter(|p| p[3] > 0 && p[3] < 255).count();
+            assert!(edge > 0);
+            for p in small.pixels().filter(|p| p[3] > 0) {
+                assert_eq!([p[0], p[1], p[2]], [255; 3], "{from} -> {to}: alpha {}", p[3]);
+            }
+        }
+    }
 
     #[test]
     fn from_yuv420_converts_bt709_tv_range() {
