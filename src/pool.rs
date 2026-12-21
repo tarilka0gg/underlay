@@ -47,15 +47,19 @@ pub(crate) fn take_dirty<T: Copy + Default>(pool: &Mutex<Vec<Vec<T>>>, n: usize)
     vec![T::default(); n]
 }
 
-/// Keep `v` for a later [`take`] if it is big and there is room.
+/// Keep `v` for a later [`take`] if it is big. The newest stay: after a
+/// resize an old size fits no request any more, and kept forever it left
+/// every later frame to the allocator.
 pub(crate) fn give<T>(pool: &Mutex<Vec<Vec<T>>>, v: Vec<T>) {
     if v.capacity() * size_of::<T>() < MIN_BYTES {
         return;
     }
     let mut kept = pool.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.len() < KEEP {
-        kept.push(v);
-    }
+    let old = (kept.len() >= KEEP).then(|| kept.remove(0));
+    kept.push(v);
+    // freed without the lock
+    drop(kept);
+    drop(old);
 }
 
 #[cfg(test)]
@@ -78,5 +82,19 @@ mod tests {
         give(&P, again);
         let small = take(&P, 1 << 20);
         assert_ne!(small.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn a_bigger_window_gets_its_buffers_kept_too() {
+        static P: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+        // a small window's frame, then the frames of a big one
+        let small = take(&P, 1 << 20);
+        give(&P, small);
+        let big = take(&P, 8 << 20);
+        let ptr = big.as_ptr();
+        give(&P, big);
+        let again = take(&P, 8 << 20);
+        assert_eq!(again.as_ptr(), ptr, "the last size is the one to keep");
+        assert!(P.lock().unwrap().len() <= KEEP);
     }
 }
