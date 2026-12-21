@@ -112,7 +112,12 @@ pub fn probe(timeout: Duration) -> Caps {
         .and_then(|_| stdout.flush())
         .is_ok()
     {
-        read_until(timeout, |bytes| da1_end(bytes).is_some())
+        let mut replies = read_until(timeout, |bytes| da1_end(bytes).is_some());
+        // Some setups answer the device-attributes query twice, a short answer first
+        // (seen in Ghostty: "\x1b[?62;c" before the graphics replies). Keep reading
+        // briefly so the graphics replies behind it are not lost.
+        replies.extend(read_until(Duration::from_millis(60), |_| false));
+        replies
     } else {
         Vec::new()
     };
