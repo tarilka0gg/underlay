@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use image::RgbaImage;
 use std::collections::VecDeque;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How pixels reach the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,13 @@ struct Ring {
 /// with a query (`a=q,f=132`) before sending them anywhere.
 pub const PREMULTIPLIED: u32 = 132;
 
+/// A number no other shared memory name of this process has: two slots of one
+/// id would take each other's names.
+fn serial() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// One image slot: each [`Kitty::place`] replaces the previous picture of this id.
 pub struct Kitty {
     pub transfer: Transfer,
@@ -67,9 +75,10 @@ pub struct Kitty {
     pub premultiplied: bool,
     id: u32,
     sent: VecDeque<String>,
-    counter: u32,
     replies: bool,
     ring: Option<Ring>,
+    /// The picture size (bytes) no ring could be made for: not tried again.
+    no_ring: Option<usize>,
 }
 
 impl Kitty {
@@ -79,9 +88,9 @@ impl Kitty {
             premultiplied: false,
             id: id.max(1),
             sent: VecDeque::new(),
-            counter: 0,
             replies: false,
             ring: None,
+            no_ring: None,
         }
     }
 
@@ -165,8 +174,18 @@ impl Kitty {
     fn ring_fill(&mut self, name: &str, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> io::Result<()> {
         if self.ring.as_ref().is_none_or(|r| r.len != len) {
             self.ring = None;
-            let base = format!("/underlay-{}-{}-r", std::process::id(), self.id);
-            let slots = (0..RING).map(|k| shm::Mapped::create(&format!("{base}{k}"), len)).collect::<io::Result<Vec<_>>>()?;
+            let base = format!("/underlay-{}-{}-r{}-", std::process::id(), self.id, serial());
+            let slots = match self.no_ring {
+                Some(failed) if failed == len => None,
+                _ => (0..RING).map(|k| shm::Mapped::create(&format!("{base}{k}"), len)).collect::<io::Result<Vec<_>>>().ok(),
+            };
+            let Some(slots) = slots else {
+                // no room for all of them, or no names to link (macOS): an
+                // object for each picture, as `place_with` makes
+                self.no_ring = Some(len);
+                return shm::fill(name, len, fill);
+            };
+            self.no_ring = None;
             self.ring = Some(Ring { len, next: 0, slots });
         }
         let ring = self.ring.as_mut().expect("made above");
@@ -197,8 +216,7 @@ impl Kitty {
         let head = format!("a=T,f={f},s={w},v={h},i={id},p={id},c={cols},r={rows},q={q},C=1{z}");
         match self.transfer {
             Transfer::Shared => {
-                let name = format!("/underlay-{}-{}-{}", std::process::id(), id, self.counter);
-                self.counter = self.counter.wrapping_add(1);
+                let name = format!("/underlay-{}-{}-{}", std::process::id(), id, serial());
                 match pixels {
                     Source::Bytes(bytes) => shm::write(&name, bytes)?,
                     Source::Fill(fill) => shm::fill(&name, len, fill)?,
@@ -260,7 +278,9 @@ pub fn remove_stale() -> usize {
         for entry in dir.flatten() {
             let name = entry.file_name();
             let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("underlay-")) else { continue };
-            let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<i32>().ok()) else { continue };
+            // the probe's name has its pid last ("underlay-probe-<pid>")
+            let pid = rest.strip_prefix("probe-").or_else(|| rest.split('-').next());
+            let Some(pid) = pid.and_then(|p| p.parse::<i32>().ok()) else { continue };
             let alive = rustix::process::Pid::from_raw(pid)
                 .is_some_and(|p| !matches!(rustix::process::test_kill_process(p), Err(rustix::io::Errno::SRCH)));
             if !alive {
@@ -302,6 +322,36 @@ fn chunks(out: &mut Vec<u8>, head: &str, data: &str) -> io::Result<()> {
 pub(crate) mod shm {
     use std::io;
 
+    /// A new, empty object. One of that name already there was left by an
+    /// earlier process of the same pid (common in containers): it goes.
+    #[cfg(unix)]
+    fn create(name: &str) -> io::Result<rustix::fd::OwnedFd> {
+        use rustix::{fs, shm};
+        unlink(name);
+        Ok(shm::open(
+            name,
+            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
+            fs::Mode::RUSR | fs::Mode::WUSR,
+        )?)
+    }
+
+    /// Give the new object `fd` its `len` bytes. Where the system can (Linux)
+    /// the memory is taken here: with the size alone, a full /dev/shm (64 MB
+    /// in most containers) shows only when the mapping is written, as a
+    /// SIGBUS that ends the program.
+    #[cfg(unix)]
+    fn set_len(fd: &rustix::fd::OwnedFd, len: usize) -> io::Result<()> {
+        use rustix::fs;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if len > 0 {
+            match rustix::io::retry_on_intr(|| fs::fallocate(fd, fs::FallocateFlags::empty(), 0, len as u64)) {
+                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {}
+                done => return Ok(done?),
+            }
+        }
+        Ok(fs::ftruncate(fd, len as u64)?)
+    }
+
     /// A shared memory object of our own, mapped until dropped (then
     /// unmapped and unlinked; names linked to it stay valid).
     pub struct Mapped {
@@ -317,16 +367,10 @@ pub(crate) mod shm {
     impl Mapped {
         #[cfg(unix)]
         pub fn create(name: &str, len: usize) -> io::Result<Mapped> {
-            use rustix::{fs, mm, shm};
-            // left by an earlier process of the same pid
-            unlink(name);
-            let fd = shm::open(
-                name,
-                shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
-                fs::Mode::RUSR | fs::Mode::WUSR,
-            )?;
+            use rustix::mm;
+            let fd = create(name)?;
             let made = (|| {
-                fs::ftruncate(&fd, len.max(1) as u64)?;
+                set_len(&fd, len.max(1))?;
                 // SAFETY: a fresh shared mapping of our own new object.
                 let ptr = unsafe {
                     mm::mmap(std::ptr::null_mut(), len.max(1), mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED, &fd, 0)?
@@ -373,15 +417,8 @@ pub(crate) mod shm {
 
     #[cfg(unix)]
     pub fn write(name: &str, bytes: &[u8]) -> io::Result<()> {
-        use rustix::{fs, shm};
         use std::io::Write;
-        let fd = shm::open(
-            name,
-            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
-            fs::Mode::RUSR | fs::Mode::WUSR,
-        )?;
-        fs::ftruncate(&fd, bytes.len() as u64)?;
-        let written = std::fs::File::from(fd).write_all(bytes);
+        let written = std::fs::File::from(create(name)?).write_all(bytes);
         if written.is_err() {
             unlink(name);
         }
@@ -391,14 +428,10 @@ pub(crate) mod shm {
     /// Create `name` with `len` zero bytes and let `fill` draw into it in place.
     #[cfg(unix)]
     pub fn fill(name: &str, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> io::Result<()> {
-        use rustix::{fs, mm, shm};
-        let fd = shm::open(
-            name,
-            shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
-            fs::Mode::RUSR | fs::Mode::WUSR,
-        )?;
+        use rustix::mm;
+        let fd = create(name)?;
         let done = (|| {
-            fs::ftruncate(&fd, len as u64)?;
+            set_len(&fd, len)?;
             if len == 0 {
                 return Ok(());
             }
@@ -507,10 +540,54 @@ mod tests {
         // the same objects again after RING pictures
         assert_eq!(inodes[RING], inodes[0]);
         assert_ne!(inodes[1], inodes[0]);
-        let ring = format!("/dev/shm/underlay-{}-13-r0", std::process::id());
-        assert!(std::path::Path::new(&ring).exists());
+        let ours = format!("underlay-{}-13-", std::process::id());
+        let left = || std::fs::read_dir("/dev/shm").unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&ours)).count();
+        assert_eq!(left(), RING);
         drop(kitty);
-        assert!(!std::path::Path::new(&ring).exists(), "the ring goes with the slot");
+        assert_eq!(left(), 0, "the ring goes with the slot");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_slots_of_one_id_keep_their_own_shared_memory() {
+        let image = |v: u8| RgbaImage::from_pixel(2, 2, image::Rgba([v; 4]));
+        let read = |k: &Kitty| std::fs::read(format!("/dev/shm{}", k.sent.back().unwrap())).unwrap();
+        let (mut a, mut b) = (Kitty::new(Transfer::Shared, 14), Kitty::new(Transfer::Shared, 14));
+        let mut out = Vec::new();
+        a.place(&mut out, &image(1), 0, 0, 1, 1, true).unwrap();
+        b.place(&mut out, &image(2), 0, 0, 1, 1, true).unwrap();
+        assert_eq!((read(&a), read(&b)), (vec![1; 16], vec![2; 16]));
+        a.place_over(&mut out, (2, 2), 0, 0, 1, 1, true, |buf| buf.fill(3)).unwrap();
+        b.place_over(&mut out, (2, 2), 0, 0, 1, 1, true, |buf| buf.fill(4)).unwrap();
+        a.place_over(&mut out, (2, 2), 0, 0, 1, 1, true, |buf| buf.fill(5)).unwrap();
+        assert_eq!((read(&a), read(&b)), (vec![5; 16], vec![4; 16]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_left_by_an_earlier_process_is_replaced() {
+        let name = format!("/underlay-{}-15-left", std::process::id());
+        for _ in 0..2 {
+            shm::write(&name, &[1, 2, 3]).unwrap();
+            shm::fill(&name, 2, &mut |buf| buf.fill(7)).unwrap();
+        }
+        assert_eq!(std::fs::read(format!("/dev/shm{name}")).unwrap(), [7, 7]);
+        shm::unlink(&name);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_memory_that_does_not_fit_is_an_error_not_a_crash() {
+        if rustix::fs::statvfs("/dev/shm").map_or(0, |v| v.f_blocks) == 0 {
+            return; // no size limit: asking for it all would take it all
+        }
+        // more than any /dev/shm holds: refused at once
+        let name = format!("/underlay-{}-16-big", std::process::id());
+        let made = shm::fill(&name, 1 << 50, &mut |_| panic!("no memory to draw into"));
+        assert!(made.is_err());
+        assert!(!std::path::Path::new(&format!("/dev/shm{name}")).exists());
+        assert!(shm::Mapped::create(&name, 1 << 50).is_err());
+        assert!(!std::path::Path::new(&format!("/dev/shm{name}")).exists());
     }
 
     #[test]
