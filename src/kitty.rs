@@ -405,7 +405,12 @@ pub(crate) mod shm {
             // SAFETY: a fresh mapping of `len` bytes of our own new object,
             // used only within this call and unmapped before it returns.
             unsafe {
-                let ptr = mm::mmap(std::ptr::null_mut(), len, mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED | mm::MapFlags::POPULATE, &fd, 0)?;
+                // all pages at once where the system can (Linux)
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let flags = mm::MapFlags::SHARED | mm::MapFlags::POPULATE;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                let flags = mm::MapFlags::SHARED;
+                let ptr = mm::mmap(std::ptr::null_mut(), len, mm::ProtFlags::READ | mm::ProtFlags::WRITE, flags, &fd, 0)?;
                 fill(std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len));
                 mm::munmap(ptr, len)?;
             }
