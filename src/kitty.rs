@@ -58,15 +58,21 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    /// Room for `width` x `height` pixels, rounded up to whole pages.
+    /// Room for `width` x `height` pixels and `more` words after them (for
+    /// what else that program has to say), rounded up to whole pages.
     /// Linux only: elsewhere an error.
-    pub fn create(width: u32, height: u32) -> io::Result<Buffer> {
+    pub fn create(width: u32, height: u32, more: usize) -> io::Result<Buffer> {
         if !cfg!(target_os = "linux") {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let len = width as usize * height as usize * 4;
-        let mapped = shm::Mapped::create(&format!("/underlay-{}-b{}", std::process::id(), serial()), len.next_multiple_of(4096))?;
+        let mapped = shm::Mapped::create(&format!("/underlay-{}-b{}", std::process::id(), serial()), (len + more * 4).next_multiple_of(4096))?;
         Ok(Buffer { mapped, len })
+    }
+
+    /// What comes after the pixels.
+    pub fn more(&self) -> &[u8] {
+        &self.mapped.bytes()[self.len..]
     }
 
     /// The picture as it is now.

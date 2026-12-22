@@ -108,16 +108,8 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
     let cells = (!matches!(style, Style::Mini | Style::Image)).then(|| Cells::new(samples));
     let cells = || cells.as_ref().expect("styles with text have cells");
     let text = match style {
-        Style::Ascii => cells().ascii(),
-        Style::Edge => cells().edges(true),
-        Style::Braille => cells().braille(255.0),
-        Style::Hybrid => cells().hybrid(),
-        Style::Half => cells().half(),
-        Style::Mix => cells().mix(),
-        Style::OverBraille | Style::OverMini => cells().letters(),
-        Style::EdgeBraille | Style::EdgeMini => cells().edges(false),
-        Style::BrailleLetters => cells().braille(255.0),
         Style::Mini | Style::Image => vec![Cell::BLANK; cols * rows],
+        _ => style_text(cells(), style),
     };
     let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
     let picture_size = picture.map(RgbaImage::dimensions);
@@ -135,9 +127,10 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
         match style {
             Style::OverBraille => layers::braille(samples, canvas, c, 0.6),
             Style::EdgeBraille => layers::braille(samples, canvas, c, 0.9),
-            Style::OverMini => layers::mini(samples, canvas, c, 1.3, 30.0, options.premultiplied),
-            Style::EdgeMini => layers::mini(samples, canvas, c, 1.2, 20.0, options.premultiplied),
-            Style::Mini => layers::mini(samples, canvas, c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1, options.premultiplied),
+            Style::OverMini | Style::EdgeMini | Style::Mini => {
+                let (gain, lift) = mini_colour(style).expect("a mini style");
+                layers::mini(samples, canvas, c, gain, lift, options.premultiplied);
+            }
             Style::BrailleLetters => layers::letters(cells(), canvas, c, 0.55),
             Style::Image => {
                 let picture = picture.expect("the image style always has a picture");
@@ -262,41 +255,78 @@ pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), 
     true
 }
 
-/// How [`render_yuv420_layer`] draws the mini style at one pixel a letter,
-/// for a program that draws the same bytes elsewhere (on a GPU): see
-/// `src/fused.rs` for the arithmetic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the mini styles' layer is drawn from an I420 picture, for a program
+/// that draws the same bytes elsewhere (on a GPU). A small cell has two
+/// letters across and two down, the left and upper ones half its size rounded
+/// down; a letter covers two samples, one under the other, and is picked by
+/// their mean brightness. See `mini` in `src/layers.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recipe {
-    /// The layer in pixels; what lies below the bands is blank.
+    /// The layer in pixels: `bands` rows of cells, the whole height.
     pub width: u32,
     pub height: u32,
-    /// Rows of small cells, two letters each: `cell_h` pixels tall, the upper
-    /// letter `upper` of them.
     pub bands: u32,
-    pub cell_h: u32,
-    pub upper: u32,
-    /// A colour of the sum `s` of two samples: `min(255, (s * mul >> 16) + lift)`.
-    pub mul: u32,
-    pub lift: u32,
-    /// Alpha by half, pixel row and letter.
-    pub ink: [[[u8; 16]; 8]; 2],
+    pub cell: (u32, u32),
+    /// A colour of the letter, by the sum of its two samples' (0 to 510).
+    pub tone: Vec<u8>,
+    /// Alpha by pixel of the cell (rows of `cell.0`), 16 letters each. A cell
+    /// four pixels high colours each pixel row by its own sample, doubled.
+    pub ink: Vec<u8>,
 }
 
 /// The [`Recipe`] of a `size` picture at `at`, as [`render_yuv420_layer`]
-/// takes them; None where that does not draw in one pass.
+/// takes them, in one of the mini styles; None where it does not apply.
 pub fn yuv420_recipe(size: (u32, u32), at: (usize, usize), style: Style, options: &Options) -> Option<Recipe> {
-    if style != Style::Mini {
-        return None;
-    }
+    let (gain, lift) = mini_colour(style)?;
     let c = layer_cell(style, None, options)?;
     let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
     let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
-    let down = (size.1 as usize).min((rows * crate::sample::PER_Y).saturating_sub(at.1));
-    if !at.1.is_multiple_of(2) || !down.is_multiple_of(2) {
+    let grid = (cols * crate::sample::PER_X, rows * crate::sample::PER_Y);
+    let inside = at.0 + size.0 as usize <= grid.0 && at.1 + size.1 as usize <= grid.1;
+    if !inside || !at.1.is_multiple_of(2) || !size.1.is_multiple_of(2) || layer_rows != options.rows {
         return None;
     }
-    let fused = crate::fused::Fused::new(c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1)?;
-    Some(fused.recipe(cols as u32 * c.0, u32::from(layer_rows) * c.1, layer_rows.into()))
+    let ink = layers::mini_ink(c)?;
+    let tone = (0..511u32).map(|sum| layers::mini_tone(sum, gain, lift)).collect();
+    Some(Recipe { width: cols as u32 * c.0, height: u32::from(layer_rows) * c.1, bands: layer_rows.into(), cell: c, tone, ink })
+}
+
+/// Gain and lift of the letters' colour in the mini styles.
+fn mini_colour(style: Style) -> Option<(f32, f32)> {
+    match style {
+        Style::OverMini => Some((1.3, 30.0)),
+        Style::EdgeMini => Some((1.2, 20.0)),
+        Style::Mini => Some(layers::MINI_COLOUR),
+        _ => None,
+    }
+}
+
+/// Only the text of `style`: for a layer drawn elsewhere ([`yuv420_recipe`]).
+pub fn render_text(samples: &Samples, style: Style) -> Frame {
+    let (cols, rows) = (samples.cols(), samples.rows());
+    Frame { cols: cols as u16, rows: rows as u16, cells: text_cells(samples, style), layer: None, layer_rows: rows as u16 }
+}
+
+fn text_cells(samples: &Samples, style: Style) -> Vec<Cell> {
+    if matches!(style, Style::Mini | Style::Image) {
+        return vec![Cell::BLANK; samples.cols() * samples.rows()];
+    }
+    style_text(&Cells::new(samples), style)
+}
+
+fn style_text(cells: &Cells, style: Style) -> Vec<Cell> {
+    match style {
+        Style::Ascii => cells.ascii(),
+        Style::Edge => cells.edges(true),
+        Style::Braille => cells.braille(255.0),
+        Style::Hybrid => cells.hybrid(),
+        Style::Half => cells.half(),
+        Style::Mix => cells.mix(),
+        Style::OverBraille | Style::OverMini => cells.letters(),
+        Style::EdgeBraille | Style::EdgeMini => cells.edges(false),
+        Style::BrailleLetters => cells.braille(255.0),
+        Style::Mini | Style::Image => Vec::new(),
+    }
 }
 
 /// Styles whose layer drawing writes every pixel, blanks too.

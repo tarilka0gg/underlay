@@ -42,6 +42,35 @@ pub(crate) fn mini_glyphs(w: u32, h: u32, cell_w: u32) -> atlas::Glyphs {
     std::sync::Arc::new(even.collect())
 }
 
+/// The alpha of each pixel of a `cell`, 16 letters each (letter 0 blank):
+/// the glyphs [`mini`] draws, side by side. None for a cell whose glyphs do
+/// not tile it.
+pub(crate) fn mini_ink(cell: (u32, u32)) -> Option<Vec<u8>> {
+    let half = (cell.0 / 2, cell.1 / 2);
+    if half.0 == 0 || half.1 == 0 {
+        return None;
+    }
+    let mut ink = vec![0u8; (cell.0 * cell.1 * 16) as usize];
+    for (left, w) in [(0, half.0), (half.0, cell.0 - half.0)] {
+        for (top, h) in [(0, half.1), (half.1, cell.1 - half.1)] {
+            for (i, g) in mini_glyphs(w, h, cell.0).iter().enumerate().skip(1) {
+                if g.dimensions() != (w, h) {
+                    return None;
+                }
+                for (x, y, p) in g.enumerate_pixels() {
+                    ink[((top + y) * cell.0 + left + x) as usize * 16 + i] = p[0];
+                }
+            }
+        }
+    }
+    Some(ink)
+}
+
+/// `gain * c + lift` for the mean of two opaque samples, by their sum.
+pub(crate) fn mini_tone(sum: u32, gain: f32, lift: f32) -> u8 {
+    ((sum as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8
+}
+
 /// RGBA pixels to draw a layer into: an image's own, or memory shared with
 /// the terminal.
 pub(crate) struct Canvas<'a> {
@@ -210,7 +239,7 @@ pub(crate) fn mini(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lif
         })
     });
     // gain * c + lift for the mean of two opaque samples, by their sum
-    let by_sum: [u8; 511] = std::array::from_fn(|sum| ((sum as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8);
+    let by_sum: [u8; 511] = std::array::from_fn(|sum| mini_tone(sum as u32, gain, lift));
     // the fast path, for opaque letters whose whole box lies in the layer, as
     // video almost all is: first each letter and colour of a row of letters
     // (plain arithmetic, no lookups by shape), then the layer one pixel row
