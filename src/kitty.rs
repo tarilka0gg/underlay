@@ -54,8 +54,17 @@ enum Source<'a> {
 /// taken the picture keeps it.
 pub struct Buffer {
     mapped: shm::Mapped,
-    len: usize,
+    width: usize,
+    height: usize,
+    /// Pixels from one row to the next, and before the first of them.
+    stride: usize,
+    origin: usize,
+    /// Pixels before what comes after the picture.
+    area: usize,
 }
+
+/// Blank pixels on every side of the picture in a [`Buffer::create_apart`].
+const MARGIN: usize = 16;
 
 impl Buffer {
     /// Room for `width` x `height` pixels and `more` words after them (for
@@ -65,24 +74,67 @@ impl Buffer {
         if !cfg!(target_os = "linux") {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let len = width as usize * height as usize * 4;
-        let mapped = shm::Mapped::create(&format!("/underlay-{}-b{}", std::process::id(), serial()), (len + more * 4).next_multiple_of(4096))?;
-        Ok(Buffer { mapped, len })
+        let (width, height) = (width as usize, height as usize);
+        let area = width * height;
+        let name = format!("/underlay-{}-b{}", std::process::id(), serial());
+        let mapped = shm::Mapped::create(&name, ((area + more) * 4).next_multiple_of(4096))?;
+        Ok(Buffer { mapped, width, height, stride: width, origin: 0, area })
+    }
+
+    /// The same in memory a terminal can hand on to the compositor, which
+    /// then puts the picture in the window on the GPU: a sealed memfd, the
+    /// rows as far apart as GPUs like them, and a blank margin, so that the
+    /// picture can be part of a layer that starts on another pixel. Only for
+    /// a terminal that answered [`Buffer::query`] with OK.
+    pub fn create_apart(width: u32, height: u32, more: usize) -> io::Result<Buffer> {
+        let (width, height) = (width as usize, height as usize);
+        let stride = (width + 2 * MARGIN).next_multiple_of(64);
+        let area = stride * (height + 2 * MARGIN);
+        let mapped = shm::Mapped::sealed(((area + more) * 4).next_multiple_of(4096))?;
+        Ok(Buffer { mapped, width, height, stride, origin: MARGIN * stride + MARGIN, area })
+    }
+
+    /// The escape that asks a terminal whether it takes such a buffer
+    /// ([`Buffer::create_apart`]): `ESC _G i=<id>;OK ESC \` if so. This one
+    /// has to be there until the answer.
+    pub fn query(&self, id: u32) -> String {
+        let (w, h, name) = (self.width, self.height, STANDARD.encode(self.payload()));
+        format!("\x1b_Gi={id},s={w},v={h},a=q,t=s,f={PREMULTIPLIED};{name}\x1b\\")
+    }
+
+    /// Where an apart picture is, as the terminal is told.
+    fn payload(&self) -> String {
+        format!("{}:{}:{}", self.path(), self.stride, self.origin)
+    }
+
+    /// Pixels from one row to the next.
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Pixels before the picture's first.
+    pub fn origin(&self) -> usize {
+        self.origin
+    }
+
+    /// Words before [`Buffer::more`].
+    pub fn area(&self) -> usize {
+        self.area
     }
 
     /// What comes after the pixels.
     pub fn more(&self) -> &[u8] {
-        &self.mapped.bytes()[self.len..]
+        &self.mapped.bytes()[self.area * 4..]
     }
 
-    /// The picture as it is now.
-    pub fn bytes(&self) -> &[u8] {
-        &self.mapped.bytes()[..self.len]
+    /// The picture's rows as they are now.
+    pub fn rows(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.height).map(|y| &self.mapped.bytes()[(self.origin + y * self.stride) * 4..][..self.width * 4])
     }
 
     /// The file another program opens to draw into it.
     pub fn path(&self) -> String {
-        format!("/dev/shm{}", self.mapped.name())
+        self.mapped.path()
     }
 }
 
@@ -234,7 +286,8 @@ impl Kitty {
         under: bool,
         buffer: &Buffer,
     ) -> io::Result<()> {
-        if self.transfer != Transfer::Shared || size.0 as usize * size.1 as usize * 4 != buffer.len {
+        let same = (size.0 as usize, size.1 as usize) == (buffer.width, buffer.height);
+        if self.transfer != Transfer::Shared || !same || buffer.mapped.is_sealed() && !self.premultiplied {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.send(out, size, (Some((col, row)), cols, rows, under), Source::Ready(buffer))
@@ -288,6 +341,11 @@ impl Kitty {
         let f = if self.premultiplied { PREMULTIPLIED } else { 32 };
         let head = format!("a=T,f={f},s={w},v={h},i={id},p={id},c={cols},r={rows},q={q},C=1{z}");
         match self.transfer {
+            // (nothing to link or unlink: the object has no name)
+            Transfer::Shared if matches!(&pixels, Source::Ready(b) if b.mapped.is_sealed()) => {
+                let Source::Ready(buffer) = pixels else { unreachable!() };
+                write!(out, "\x1b_G{head},t=s;{}\x1b\\", STANDARD.encode(buffer.payload()))?;
+            }
             Transfer::Shared => {
                 let name = format!("/underlay-{}-{}-{}", std::process::id(), id, serial());
                 match pixels {
@@ -432,6 +490,9 @@ pub(crate) mod shm {
     /// unmapped and unlinked; names linked to it stay valid).
     pub struct Mapped {
         name: String,
+        /// Of an object without a name.
+        #[cfg(target_os = "linux")]
+        fd: Option<rustix::fd::OwnedFd>,
         ptr: *mut u8,
         len: usize,
     }
@@ -451,7 +512,13 @@ pub(crate) mod shm {
                 let ptr = unsafe {
                     mm::mmap(std::ptr::null_mut(), len.max(1), mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED, &fd, 0)?
                 };
-                let mapped = Mapped { name: name.to_owned(), ptr: ptr.cast(), len };
+                let mapped = Mapped {
+                    name: name.to_owned(),
+                    #[cfg(target_os = "linux")]
+                    fd: None,
+                    ptr: ptr.cast(),
+                    len,
+                };
                 // names are linked to it: check that works here at all
                 let probe = format!("{name}-probe");
                 mapped.link(&probe)?;
@@ -469,8 +536,38 @@ pub(crate) mod shm {
             Err(io::ErrorKind::Unsupported.into())
         }
 
-        pub fn name(&self) -> &str {
-            &self.name
+        /// A memfd of `len` zero bytes that can never be made smaller: what
+        /// the kernel asks of memory it is to show to a GPU.
+        #[cfg(target_os = "linux")]
+        pub fn sealed(len: usize) -> io::Result<Mapped> {
+            use rustix::{fs, mm};
+            let fd = fs::memfd_create("underlay", fs::MemfdFlags::CLOEXEC | fs::MemfdFlags::ALLOW_SEALING)?;
+            set_len(&fd, len.max(1))?;
+            fs::fcntl_add_seals(&fd, fs::SealFlags::SHRINK | fs::SealFlags::GROW)?;
+            // SAFETY: a fresh shared mapping of our own new object.
+            let ptr = unsafe {
+                mm::mmap(std::ptr::null_mut(), len.max(1), mm::ProtFlags::READ | mm::ProtFlags::WRITE, mm::MapFlags::SHARED, &fd, 0)?
+            };
+            Ok(Mapped { name: String::new(), fd: Some(fd), ptr: ptr.cast(), len })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn sealed(_len: usize) -> io::Result<Mapped> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn is_sealed(&self) -> bool {
+            self.name.is_empty()
+        }
+
+        /// The file it is, for other programs of this user.
+        pub fn path(&self) -> String {
+            #[cfg(target_os = "linux")]
+            if let Some(fd) = &self.fd {
+                use rustix::fd::AsRawFd;
+                return format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd());
+            }
+            format!("/dev/shm{}", self.name)
         }
 
         pub fn bytes(&self) -> &[u8] {
@@ -496,7 +593,9 @@ pub(crate) mod shm {
             unsafe {
                 let _ = rustix::mm::munmap(self.ptr.cast(), self.len.max(1));
             }
-            unlink(&self.name);
+            if !self.is_sealed() {
+                unlink(&self.name);
+            }
         }
     }
 
@@ -608,6 +707,29 @@ mod tests {
         let mut out = Vec::new();
         kitty.place(&mut out, &image, 0, 0, 1, 1, true).unwrap();
         assert!(text(out).contains(",i=5,p=5,c=1,r=1,q=0,C=1,"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_apart_buffer_has_a_margin_and_no_name() {
+        use std::os::unix::fs::FileExt;
+        let b = Buffer::create_apart(100, 10, 7).unwrap();
+        assert_eq!((b.stride(), b.origin(), b.area()), (192, 16 * 192 + 16, 192 * 42));
+        assert!(b.more().len() >= 28);
+        // another program draws the second row
+        let file = std::fs::OpenOptions::new().write(true).open(b.path()).unwrap();
+        file.write_all_at(&[9; 400], (b.origin() + b.stride()) as u64 * 4).unwrap();
+        assert!(file.set_len(10).is_err(), "never smaller");
+        assert_eq!(b.rows().map(|r| (r.len(), r[0], r[399])).collect::<Vec<_>>()[..3], [(400, 0, 0), (400, 9, 9), (400, 0, 0)]);
+        let mut kitty = Kitty::new(Transfer::Shared, 5);
+        let mut out = Vec::new();
+        assert!(kitty.place_ready(&mut out, (100, 10), 0, 0, 8, 1, true, &b).is_err(), "RGBA is not what is in it");
+        kitty.premultiplied = true;
+        kitty.place_ready(&mut out, (100, 10), 0, 0, 8, 1, true, &b).unwrap();
+        let name = STANDARD.encode(format!("{}:192:3088", b.path()));
+        assert!(text(out).contains(&format!(",t=s;{name}\x1b\\")));
+        assert_eq!(b.query(7), format!("\x1b_Gi=7,s=100,v=10,a=q,t=s,f=132;{name}\x1b\\"));
+        assert!(kitty.sent.is_empty());
     }
 
     #[cfg(unix)]
