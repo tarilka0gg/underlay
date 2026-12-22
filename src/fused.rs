@@ -121,7 +121,7 @@ impl Fused {
         let t = YuvTables::new();
         // one chroma row's red, green and blue terms per picture column (two
         // columns share each), padded to whole vectors
-        let padded = across.div_ceil(8) * 8 + 16;
+        let padded = across.div_ceil(16) * 16 + 16;
         let (mut cr, mut cg, mut cb) = (vec![0i32; padded], vec![0i32; padded], vec![0i32; padded]);
         // SAFETY (whole function): every pointer below is into a slice, at an
         // offset checked against its length where it is made.
@@ -146,34 +146,24 @@ impl Fused {
             let bias = _mm256_set1_epi32(32768);
             let dup_lo = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
             let dup_hi = _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7);
-            // after packing, each 128-bit lane holds b0..3 r0..3 g0..3 g0..3:
-            // [b, r] and [g, 0] as 16-bit pairs per pixel
-            let sh_x = _mm256_setr_epi8(
-                0, -1, 4, -1, 1, -1, 5, -1, 2, -1, 6, -1, 3, -1, 7, -1, 0, -1, 4, -1, 1, -1, 5, -1, 2, -1, 6, -1, 3, -1, 7, -1,
-            );
-            let sh_g = _mm256_setr_epi8(
-                8, -1, -1, -1, 9, -1, -1, -1, 10, -1, -1, -1, 11, -1, -1, -1, 8, -1, -1, -1, 9, -1, -1, -1, 10, -1, -1, -1, 11, -1, -1, -1,
-            );
             let w_x = _mm256_set1_epi32(722 | 2126 << 16);
             let w_g = _mm256_set1_epi32(7152);
             let kl = _mm256_set1_ps(1.0 / (10_000.0 * 255.0));
-            let p5 = _mm256_set1_ps(0.5);
-            let letters = _mm256_set1_ps(atlas::MINI_CHARS as f32);
-            let top_letter = _mm256_set1_epi32(atlas::MINI_CHARS as i32 - 1);
-            let hi80 = _mm256_set1_epi32(0x8000_8000u32 as i32);
+            let half_letters = _mm256_set1_ps(0.5 * atlas::MINI_CHARS as f32);
+            let top_letter = _mm256_set1_epi16(atlas::MINI_CHARS as i16 - 1);
+            let hi80 = _mm256_set1_epi16(0x8000u16 as i16);
             let mul = _mm256_set1_epi16(self.mul as i16);
             let lift = _mm256_set1_epi16(self.lift as i16);
             let c255 = _mm256_set1_epi16(255);
-            let a_one = _mm256_set1_epi32(0x00FF_0000);
+            let c257 = _mm256_set1_epi16(257);
             let r128 = _mm256_set1_epi16(128);
-            let lo16 = _mm256_set1_epi32(0xFFFF);
-            let byte0 = _mm256_set1_epi32(0xFF);
             let zero = _mm256_setzero_si256();
             let tables: [Vec<__m256i>; 2] =
                 [0, 1].map(|hf| self.ink[hf].iter().map(|r| _mm256_broadcastsi128_si256(_mm_loadu_si128(r.as_ptr().cast()))).collect());
             let stride = width * 4;
             let out = layer.as_mut_ptr();
-            let mut tail = [[0u32; 8]; MAX_ROWS];
+            // letters two pixels high show each row's own sample
+            let split = self.cell_h == 4;
             for ly in 0..bands * 2 {
                 let (r, hf) = (ly / 2, ly % 2);
                 let (oy, rows) = (r * self.cell_h + hf * self.upper, self.ink[hf].len());
@@ -224,76 +214,86 @@ impl Fused {
                 }
                 let (y0, y1) = (&y_plane[py * w..py * w + across], &y_plane[(py + 1) * w..(py + 1) * w + across]);
                 let tabs = &tables[hf];
+                // Sixteen columns at a time, each colour in 16-bit lanes of
+                // its own. Packing two vectors leaves the columns in the
+                // order 0-3 8-11 | 4-7 12-15, and unpacking a pair of such
+                // vectors gives 0-7 and 8-15 back: nothing is permuted.
                 let mut px = 0;
                 while px < across {
-                    let n = (across - px).min(8);
-                    let mut pad0 = [0u8; 8];
-                    let mut pad1 = [0u8; 8];
-                    let (p0, p1) = if n == 8 {
+                    let n = (across - px).min(16);
+                    let mut pad0 = [0u8; 16];
+                    let mut pad1 = [0u8; 16];
+                    let (p0, p1) = if n == 16 {
                         (y0.as_ptr().add(px), y1.as_ptr().add(px))
                     } else {
                         pad0[..n].copy_from_slice(&y0[px..]);
                         pad1[..n].copy_from_slice(&y1[px..]);
                         (pad0.as_ptr(), pad1.as_ptr())
                     };
-                    let vr = _mm256_loadu_si256(cr.as_ptr().add(px).cast());
-                    let vg = _mm256_loadu_si256(cg.as_ptr().add(px).cast());
-                    let vb = _mm256_loadu_si256(cb.as_ptr().add(px).cast());
-                    // one sample row: [b, r] and [g, 0] pairs, and its luma
+                    let term = |v: &[i32], at: usize| _mm256_loadu_si256(v.as_ptr().add(px + at).cast());
+                    // one sample row: blue, green, red, and its luma
                     let row = |p: *const u8| {
-                        let yv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast())));
-                        let l = rnd(_mm256_mul_ps(_mm256_sub_ps(yv, c16), ky));
-                        let sr = _mm256_srai_epi32(_mm256_add_epi32(l, vr), 16);
-                        let sg = _mm256_srai_epi32(_mm256_add_epi32(l, vg), 16);
-                        let sb = _mm256_srai_epi32(_mm256_add_epi32(l, vb), 16);
-                        // packs/packus clamp to 0..255, as the samples do
-                        let bytes = _mm256_packus_epi16(_mm256_packs_epi32(sb, sr), _mm256_packs_epi32(sg, sg));
-                        let xx = _mm256_shuffle_epi8(bytes, sh_x);
-                        let gg = _mm256_shuffle_epi8(bytes, sh_g);
-                        let s = _mm256_add_epi32(_mm256_madd_epi16(xx, w_x), _mm256_madd_epi16(gg, w_g));
-                        (xx, gg, _mm256_mul_ps(_mm256_cvtepi32_ps(s), kl))
-                    };
-                    let (xt, gt, lt) = row(p0);
-                    let (xb, gb, lb) = row(p1);
-                    let level = _mm256_mul_ps(_mm256_add_ps(lt, lb), p5);
-                    let letter = _mm256_min_epi32(_mm256_cvttps_epi32(_mm256_mul_ps(level, letters)), top_letter);
-                    // pshufb index: the letter in both 16-bit halves, the high bytes zero
-                    let idx = _mm256_or_si256(_mm256_or_si256(letter, _mm256_slli_epi32(letter, 16)), hi80);
-                    let colour = |a: __m256i, b: __m256i| _mm256_min_epi16(_mm256_add_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(a, b), mul), lift), c255);
-                    // [b, r] and [g, lift]: the letter's colour, or with
-                    // letters two pixels high each row's own sample
-                    // (layers::mini's `split`)
-                    let split = self.cell_h == 4;
-                    let cxs = if split { [colour(xt, xt), colour(xb, xb)] } else { [colour(xt, xb); 2] };
-                    let cgrs = if split { [colour(gt, gt), colour(gb, gb)] } else { [colour(gt, gb); 2] };
-                    for (dy, &tab) in tabs.iter().enumerate() {
-                        let (cx, cgr) = (cxs[dy.min(1)], cgrs[dy.min(1)]);
-                        let a = _mm256_shuffle_epi8(tab, idx); // [alpha, alpha]
-                        let pixels = if premul {
-                            let times = |c: __m256i| {
-                                let m = _mm256_add_epi16(_mm256_mullo_epi16(c, a), r128);
-                                _mm256_srli_epi16(_mm256_add_epi16(m, _mm256_srli_epi16(m, 8)), 8)
-                            };
-                            // b*a, g*a, r*a, a
-                            _mm256_or_si256(times(cx), _mm256_slli_epi16(times(_mm256_or_si256(cgr, a_one)), 8))
-                        } else {
-                            // r, g, b, a; nothing where the letter has no ink
-                            let rb = _mm256_or_si256(_mm256_slli_epi32(cx, 16), _mm256_srli_epi32(cx, 16));
-                            // (the colour's upper half holds the lift: not alpha)
-                            let ga = _mm256_or_si256(_mm256_and_si256(cgr, lo16), _mm256_andnot_si256(lo16, a));
-                            let p = _mm256_or_si256(rb, _mm256_slli_epi16(ga, 8));
-                            let none = _mm256_cmpeq_epi32(_mm256_and_si256(a, byte0), zero);
-                            _mm256_andnot_si256(none, p)
+                        let luma = |p: *const u8| {
+                            let y = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(p.cast())));
+                            rnd(_mm256_mul_ps(_mm256_sub_ps(y, c16), ky))
                         };
-                        let at = out.add((oy + dy) * stride + (left + px) * 4);
-                        if n == 8 {
-                            _mm256_storeu_si256(at.cast(), pixels);
+                        let (l0, l1) = (luma(p), luma(p.add(8)));
+                        // clamped to 0..255, as the samples are
+                        let channel = |v: &[i32]| {
+                            let a = _mm256_srai_epi32(_mm256_add_epi32(l0, term(v, 0)), 16);
+                            let b = _mm256_srai_epi32(_mm256_add_epi32(l1, term(v, 8)), 16);
+                            _mm256_min_epi16(_mm256_packus_epi32(a, b), c255)
+                        };
+                        let (b, g, r) = (channel(&cb), channel(&cg), channel(&cr));
+                        let sum = |br: __m256i, g: __m256i| {
+                            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_madd_epi16(br, w_x), _mm256_madd_epi16(g, w_g))), kl)
+                        };
+                        let s0 = sum(_mm256_unpacklo_epi16(b, r), _mm256_unpacklo_epi16(g, zero));
+                        let s1 = sum(_mm256_unpackhi_epi16(b, r), _mm256_unpackhi_epi16(g, zero));
+                        ([b, g, r], [s0, s1])
+                    };
+                    let (ct, lt) = row(p0);
+                    let (cb, lb) = row(p1);
+                    // (twice the level times half the letters: both exact)
+                    let letter = |k: usize| _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_add_ps(lt[k], lb[k]), half_letters));
+                    let letter = _mm256_min_epi16(_mm256_packs_epi32(letter(0), letter(1)), top_letter);
+                    // pshufb index: the letter in the low byte, the high one zero
+                    let idx = _mm256_or_si256(letter, hi80);
+                    let colour = |a: __m256i, b: __m256i| _mm256_min_epi16(_mm256_add_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(a, b), mul), lift), c255);
+                    // the letter's colour, or with letters two pixels high
+                    // each row's own sample (layers::mini's `split`)
+                    let colours = |a: &[__m256i; 3], b: &[__m256i; 3]| [colour(a[0], b[0]), colour(a[1], b[1]), colour(a[2], b[2])];
+                    let c0 = if split { colours(&ct, &ct) } else { colours(&ct, &cb) };
+                    let c1 = if split { colours(&cb, &cb) } else { c0 };
+                    for (dy, &tab) in tabs.iter().enumerate() {
+                        let [b, g, r] = if dy == 0 { c0 } else { c1 };
+                        let a = _mm256_shuffle_epi8(tab, idx);
+                        let (lo, hi) = if premul {
+                            // (c * a + 128) * 257 >> 16 is c * a / 255, rounded
+                            let times = |c: __m256i| _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(c, a), r128), c257);
+                            let bg = _mm256_or_si256(times(b), _mm256_slli_epi16(times(g), 8));
+                            let ra = _mm256_or_si256(times(r), _mm256_slli_epi16(a, 8));
+                            (bg, ra)
                         } else {
-                            _mm256_storeu_si256(tail[dy].as_mut_ptr().cast(), pixels);
-                            std::ptr::copy_nonoverlapping(tail[dy].as_ptr().cast::<u8>(), at, n * 4);
+                            // nothing where the letter has no ink
+                            let ink = _mm256_cmpgt_epi16(a, zero);
+                            let rg = _mm256_or_si256(r, _mm256_slli_epi16(g, 8));
+                            let ba = _mm256_or_si256(b, _mm256_slli_epi16(a, 8));
+                            (_mm256_and_si256(rg, ink), _mm256_and_si256(ba, ink))
+                        };
+                        let (p0, p1) = (_mm256_unpacklo_epi16(lo, hi), _mm256_unpackhi_epi16(lo, hi));
+                        let at = out.add((oy + dy) * stride + (left + px) * 4);
+                        if n == 16 {
+                            _mm256_storeu_si256(at.cast(), p0);
+                            _mm256_storeu_si256(at.add(32).cast(), p1);
+                        } else {
+                            let mut tail = [0u32; 16];
+                            _mm256_storeu_si256(tail.as_mut_ptr().cast(), p0);
+                            _mm256_storeu_si256(tail.as_mut_ptr().add(8).cast(), p1);
+                            std::ptr::copy_nonoverlapping(tail.as_ptr().cast::<u8>(), at, n * 4);
                         }
                     }
-                    px += 8;
+                    px += 16;
                 }
             }
         }
@@ -360,6 +360,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Every luma with every pair of chroma values: sums that lie on the edge
+    /// between two colours are too rare for random pictures to meet.
+    #[test]
+    fn one_pass_draws_every_colour_the_same() {
+        let (w, h) = (512usize, 512usize);
+        // a chroma sample's four pixels have the same luma: 256 pictures
+        for luma in 0..=255u8 {
+            let mut p = vec![luma; w * h + 2 * 256 * 256];
+            for v in 0..256 {
+                for u in 0..256 {
+                    p[w * h + v * 256 + u] = u as u8;
+                    p[w * h + 256 * 256 + v * 256 + u] = v as u8;
+                }
+            }
+            let mut o = Options::new(256, 128, (2, 4));
+            o.premultiplied = luma % 2 == 0;
+            let s = Samples::from_yuv420(&p, w as u32, h as u32, 256, 128, 0, 0);
+            let (lw, lh) = layer_size(&s, Style::Mini, &o).unwrap();
+            let mut want = vec![0u8; lw as usize * lh as usize * 4];
+            render_samples_over(&s, Style::Mini, &o, &mut want);
+            let mut got = vec![0xC3u8; want.len()];
+            assert!(render_yuv420_layer(&p, (w as u32, h as u32), (0, 0), Style::Mini, &o, &mut got));
+            assert!(want == got, "luma {luma}");
         }
     }
 
