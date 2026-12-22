@@ -66,6 +66,24 @@ impl Fused {
         Some(Fused { ink, mul: mul as u16, lift: li as u16, cell_h: cell.1 as usize, upper: upper as usize })
     }
 
+    /// What it draws with, for another program to draw the same.
+    pub(crate) fn recipe(&self, width: u32, height: u32, bands: u32) -> crate::Recipe {
+        let mut ink = [[[0u8; 16]; MAX_ROWS]; 2];
+        for (to, from) in ink.iter_mut().zip(&self.ink) {
+            to[..from.len()].copy_from_slice(from);
+        }
+        crate::Recipe {
+            width,
+            height,
+            bands,
+            cell_h: self.cell_h as u32,
+            upper: self.upper as u32,
+            mul: self.mul.into(),
+            lift: self.lift.into(),
+            ink,
+        }
+    }
+
     /// Draws the layer (`width` = 2 x cols pixels, `bands` bands of
     /// `cell_h` rows, then `below` blank rows) of a `w` x `h` I420 picture at
     /// (`left`, `top`) in a grid of `grid` samples. Writes every pixel.

@@ -262,6 +262,43 @@ pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), 
     true
 }
 
+/// How [`render_yuv420_layer`] draws the mini style at one pixel a letter,
+/// for a program that draws the same bytes elsewhere (on a GPU): see
+/// `src/fused.rs` for the arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    /// The layer in pixels; what lies below the bands is blank.
+    pub width: u32,
+    pub height: u32,
+    /// Rows of small cells, two letters each: `cell_h` pixels tall, the upper
+    /// letter `upper` of them.
+    pub bands: u32,
+    pub cell_h: u32,
+    pub upper: u32,
+    /// A colour of the sum `s` of two samples: `min(255, (s * mul >> 16) + lift)`.
+    pub mul: u32,
+    pub lift: u32,
+    /// Alpha by half, pixel row and letter.
+    pub ink: [[[u8; 16]; 8]; 2],
+}
+
+/// The [`Recipe`] of a `size` picture at `at`, as [`render_yuv420_layer`]
+/// takes them; None where that does not draw in one pass.
+pub fn yuv420_recipe(size: (u32, u32), at: (usize, usize), style: Style, options: &Options) -> Option<Recipe> {
+    if style != Style::Mini {
+        return None;
+    }
+    let c = layer_cell(style, None, options)?;
+    let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
+    let layer_rows = options.layer_rows.unwrap_or(options.rows).min(options.rows);
+    let down = (size.1 as usize).min((rows * crate::sample::PER_Y).saturating_sub(at.1));
+    if !at.1.is_multiple_of(2) || !down.is_multiple_of(2) {
+        return None;
+    }
+    let fused = crate::fused::Fused::new(c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1)?;
+    Some(fused.recipe(cols as u32 * c.0, u32::from(layer_rows) * c.1, layer_rows.into()))
+}
+
 /// Styles whose layer drawing writes every pixel, blanks too.
 fn draws_every_pixel(style: Style) -> bool {
     matches!(style, Style::Mini | Style::OverMini | Style::EdgeMini)

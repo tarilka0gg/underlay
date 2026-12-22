@@ -33,7 +33,7 @@ pub mod term;
 mod text;
 mod workers;
 
-pub use render::{Cell, Frame, Options, layer_size, layer_size_for, render, render_samples, render_samples_into, render_samples_over, render_yuv420_layer};
+pub use render::{Cell, Frame, Options, Recipe, yuv420_recipe, layer_size, layer_size_for, render, render_samples, render_samples_into, render_samples_over, render_yuv420_layer};
 pub use resize::{i420_len, resize_yuv420};
 pub use sample::Samples;
 pub use style::Style;

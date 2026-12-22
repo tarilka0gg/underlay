@@ -45,6 +45,39 @@ enum Source<'a> {
     Fill(&'a mut dyn FnMut(&mut [u8])),
     /// Drawn into a buffer that may hold an old picture.
     Over(&'a mut dyn FnMut(&mut [u8])),
+    /// Drawn already, by someone else.
+    Ready(&'a Buffer),
+}
+
+/// Shared memory for one picture that another program draws (a GPU, say),
+/// shown with [`Kitty::place_ready`]. Gone when dropped; a terminal that has
+/// taken the picture keeps it.
+pub struct Buffer {
+    mapped: shm::Mapped,
+    len: usize,
+}
+
+impl Buffer {
+    /// Room for `width` x `height` pixels, rounded up to whole pages.
+    /// Linux only: elsewhere an error.
+    pub fn create(width: u32, height: u32) -> io::Result<Buffer> {
+        if !cfg!(target_os = "linux") {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let len = width as usize * height as usize * 4;
+        let mapped = shm::Mapped::create(&format!("/underlay-{}-b{}", std::process::id(), serial()), len.next_multiple_of(4096))?;
+        Ok(Buffer { mapped, len })
+    }
+
+    /// The picture as it is now.
+    pub fn bytes(&self) -> &[u8] {
+        &self.mapped.bytes()[..self.len]
+    }
+
+    /// The file another program opens to draw into it.
+    pub fn path(&self) -> String {
+        format!("/dev/shm{}", self.mapped.name())
+    }
 }
 
 /// Buffers [`Kitty::place_over`] draws into in turn. A buffer is drawn again
@@ -180,6 +213,27 @@ impl Kitty {
         self.send(out, size, (Some((col, row)), cols, rows, under), Source::Over(&mut once))
     }
 
+    /// Show the `size` picture in `buffer`, drawn there by another program.
+    /// It must stay as it is until the terminal has taken a later one.
+    /// Shared memory only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_ready(
+        &mut self,
+        out: &mut Vec<u8>,
+        size: (u32, u32),
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+        under: bool,
+        buffer: &Buffer,
+    ) -> io::Result<()> {
+        if self.transfer != Transfer::Shared || size.0 as usize * size.1 as usize * 4 != buffer.len {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.send(out, size, (Some((col, row)), cols, rows, under), Source::Ready(buffer))
+    }
+
     /// The next of [`Ring`]'s buffers drawn by `fill` and linked as `name`.
     fn ring_fill(&mut self, name: &str, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> io::Result<()> {
         if self.ring.as_ref().is_none_or(|r| r.len != len) {
@@ -234,6 +288,7 @@ impl Kitty {
                     Source::Bytes(bytes) => shm::write(&name, bytes)?,
                     Source::Fill(fill) => shm::fill(&name, len, fill)?,
                     Source::Over(fill) => self.ring_fill(&name, len, fill)?,
+                    Source::Ready(buffer) => buffer.mapped.link(&name)?,
                 }
                 write!(out, "\x1b_G{head},t=s;{}\x1b\\", STANDARD.encode(&name))?;
                 self.sent.push_back(name);
@@ -247,6 +302,8 @@ impl Kitty {
                 let filled;
                 let raw = match pixels {
                     Source::Bytes(bytes) => bytes,
+                    // (place_ready asks for shared memory)
+                    Source::Ready(_) => return Err(io::ErrorKind::InvalidInput.into()),
                     Source::Fill(fill) | Source::Over(fill) => {
                         let mut buf = vec![0u8; len];
                         fill(&mut buf);
@@ -404,6 +461,15 @@ pub(crate) mod shm {
         #[cfg(not(unix))]
         pub fn create(_name: &str, _len: usize) -> io::Result<Mapped> {
             Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub fn bytes(&self) -> &[u8] {
+            // SAFETY: `len` bytes mapped by `create`, there until drop.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
 
         pub fn buf(&mut self) -> &mut [u8] {
