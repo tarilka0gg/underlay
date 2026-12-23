@@ -45,8 +45,8 @@ Elsewhere each one falls back to the nearest text style (`Style::fallback`).
 For Linux x86_64 there is an archive with the viewer on the [releases page](https://github.com/tarilka0gg/underlay/releases/latest); it needs glibc 2.35 or newer and nothing else:
 
 ```sh
-tar xf underlay-0.2.0-linux-x86_64.tar.xz
-underlay-0.2.0-linux-x86_64/install.sh      # into ~/.local/bin
+tar xf underlay-0.3.0-linux-x86_64.tar.xz
+underlay-0.3.0-linux-x86_64/install.sh      # into ~/.local/bin
 ```
 
 Or build it with Cargo:
@@ -100,7 +100,7 @@ underlay is not on crates.io; take it from git, at a release tag:
 
 ```toml
 [dependencies]
-underlay = { git = "https://github.com/tarilka0gg/underlay", tag = "v0.2.0" }
+underlay = { git = "https://github.com/tarilka0gg/underlay", tag = "v0.3.0" }
 ```
 
 ```rust

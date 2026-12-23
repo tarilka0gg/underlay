@@ -5,13 +5,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
+- Pictures drawn by another program, a GPU for one: `Buffer`, `place_ready` and
+  `yuv420_recipe`, which says how the mini styles are drawn so that the bytes are
+  the same; `render_text` draws only the text over such a layer.
+- `Buffer::create_apart`: memory the compositor can show itself, for terminals
+  that answer `Buffer::query` (underterm).
 - `underlay --print`: a picture between the lines of a shell, or as text into a
   file. In the library: `Kitty::place_here`, `Frame::write_lines` and
   `term::probe_inline`.
 - The viewer takes several files (up and down), and plays animated PNG and WebP.
 
 ### Changed
+- `mini` is drawn sixteen columns at a time: a 1696x832 picture takes 1.07 ms
+  instead of 1.40, the same bytes.
 - The viewer sends a still picture once, not every second, and follows a change
   of the font size.
 - Drawing into shared memory costs less (12 MB picture: 0.7 ms), and after a
