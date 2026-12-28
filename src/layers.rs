@@ -214,9 +214,13 @@ also_avx2! {
         let levels = luma.iter().zip(luma_below);
         for (glyph, (&weight, (&a, &b))) in glyph.iter_mut().zip(weight.iter().zip(levels)) {
             // luma(mean colour) x coverage is the mean of the samples' luma x
-            // alpha. Through i32: a cast to an unsigned type is much slower.
-            let index = (((a + b) * 0.5 * atlas::MINI_CHARS as f32) as i32).clamp(0, atlas::MINI_CHARS as i32 - 1);
-            *glyph = if weight == 0 { 0 } else { index as u8 };
+            // alpha
+            let level = (a + b) * 0.5 * atlas::MINI_CHARS as f32;
+            // (this order of `max` and `min` also makes a NaN 0)
+            let level = level.max(0.0).min(atlas::MINI_CHARS as f32 - 1.0);
+            // SAFETY: 0..=11 by now. A checked `as` does not vectorize.
+            let index = unsafe { level.to_int_unchecked::<i32>() } as u8;
+            *glyph = if weight == 0 { 0 } else { index };
         }
     }
 }
@@ -339,12 +343,12 @@ impl Mini {
         let (cell_w, half) = (self.cell.0, self.cell.0 / 2);
         let rgb = |c: [u8; 4]| u32::from_le_bytes(c) & 0x00FF_FFFF;
         let cells = shade.as_chunks::<2>().0[..cells].iter().map(|two| two.map(rgb)).enumerate();
-        if cell_w <= NARROW {
+        if cell_w <= 8 {
             // whole stores, what is too much is overwritten by the next cell
             for (i, [left, right]) in cells {
-                let two = &mut colour[i * cell_w..][..NARROW];
-                two[..NARROW / 2].fill(left);
-                two[half..][..NARROW / 2].fill(right);
+                let two = &mut colour[i * cell_w..][..8];
+                two[..4].fill(left);
+                two[half..][..4].fill(right);
             }
         } else {
             for (i, [left, right]) in cells {
@@ -550,7 +554,7 @@ fn draw_mini(source: Source, canvas: Canvas, cell: (u32, u32), (gain, lift): (f3
             mini.band(px, luma, width, out, &mut scratch, premul);
         }
     };
-    let each = bands.div_ceil(workers(drawn.len() / 4)).max(1);
+    let each = bands.div_ceil(workers(drawn.len() / 4, mini.cell.0 * mini.cell.1)).max(1);
     let jobs = drawn.chunks_mut(each * band).enumerate().map(|(i, part)| {
         let draw = &draw;
         Box::new(move || draw(i * each, part)) as Box<dyn FnOnce() + Send + '_>
@@ -558,12 +562,13 @@ fn draw_mini(source: Source, canvas: Canvas, cell: (u32, u32), (gain, lift): (f3
     crate::workers::run(jobs.collect());
 }
 
-/// Threads worth using for a layer of `pixels`: one per ~1.5M pixels, at
-/// most 4. Each thread costs CPU of its own (8 threads took a quarter more
-/// in all than one); a full 3x screen, ~3.4M pixels, gets two.
-fn workers(pixels: usize) -> usize {
+/// Threads worth using for a layer of `pixels` in cells of `area` pixels: one
+/// per ~4M of work, at most 4, where a cell weighs 32 pixels on top of its own.
+/// Each thread costs CPU of its own, a third more for a large window's layer.
+/// A full screen of 3x8 cells gets two, one of 5x13 cells or larger one.
+fn workers(pixels: usize, area: usize) -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (pixels / 1_500_000).clamp(1, cores.min(4))
+    ((pixels + pixels / area * 32) / 4_000_000).clamp(1, cores.min(4))
 }
 
 /// One round dot per lit sample (2x4 per cell), ordered dither, colour times `gain`.

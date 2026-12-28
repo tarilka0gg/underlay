@@ -63,7 +63,9 @@ fn cases() -> Vec<Case> {
         }
     }
     // ytcli's finer letters: only the layer, straight from the planes
-    let finer = [("2x", 500, 106, (5, 13), 0), ("2x margins", 500, 106, (5, 13), 80), ("3x", 833, 172, (3, 8), 0), ("4x", 848, 208, (2, 5), 0)];
+    let finer = [("2x", 500, 106, (5, 13), 0), ("2x margins", 500, 106, (5, 13), 80), ("3x", 833, 172, (3, 8), 0), ("4x", 848, 208, (2, 5), 0),
+        // on 6x13 px terminal cells: 2x, and 3x and finer
+        ("3x7", 565, 148, (3, 7), 0), ("2x4", 848, 260, (2, 4), 0)];
     for (scale, cols, rows, cell, margin) in finer {
         let (mut planes, mut layer) = (Vec::new(), Vec::new());
         all.push((format!("video {scale} letters"), Box::new(move |hash| {

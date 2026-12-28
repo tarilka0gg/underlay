@@ -84,7 +84,10 @@ also_avx2! {
 /// One output sample: two neighbours of a mixed row, weighed.
 #[inline]
 fn between(mixed: &[i16], (x0, f): (u32, u32)) -> u8 {
-    let (p, q) = (i32::from(mixed[x0 as usize]), i32::from(mixed[x0 as usize + 1]));
+    // SAFETY: `plane` makes every `x0` less than `w - 1`, or 0, and `mixed` is
+    // `w + 8` long
+    let (p, q) = unsafe { (*mixed.get_unchecked(x0 as usize), *mixed.get_unchecked(x0 as usize + 1)) };
+    let (p, q) = (i32::from(p), i32::from(q));
     ((p * (256 - f as i32) + q * f as i32 + 16384) >> 15) as u8
 }
 
@@ -153,7 +156,7 @@ mod tests {
 
     #[test]
     fn flat_stays_flat_and_sizes_fit() {
-        for (from, to) in [((854, 480), (1645, 832)), ((7, 5), (13, 9)), ((3, 3), (3, 3)), ((10, 10), (4, 3))] {
+        for (from, to) in [((854, 480), (1645, 832)), ((7, 5), (13, 9)), ((1, 1), (5, 3)), ((3, 3), (3, 3)), ((10, 10), (4, 3))] {
             let src = vec![77u8; i420_len(from)];
             let mut out = Vec::new();
             assert!(resize_yuv420(&src, from, to, &mut out));
