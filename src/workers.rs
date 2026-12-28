@@ -7,122 +7,90 @@
 //! spinning, so no power is spent while waiting).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+type Job<'a> = Box<dyn FnOnce() + Send + 'a>;
 
-static WORKERS: Mutex<Vec<Sender<Job>>> = Mutex::new(Vec::new());
+static WORKERS: Mutex<Vec<Sender<Job<'static>>>> = Mutex::new(Vec::new());
 
-/// Counts jobs still running; `wait` returns when all are done.
-struct Latch {
-    left: Mutex<usize>,
-    done: Condvar,
-    panicked: AtomicBool,
-}
+/// Every job holds a sender of this channel until it has finished, and sends
+/// on it if it panicked. So the channel is closed when all are done, and
+/// reading it to the end waits for them. Also when dropped: the caller's own
+/// job may panic, and the others still borrow from it.
+struct Running(Receiver<()>);
 
-impl Latch {
-    fn finish(&self) {
-        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
-        *left -= 1;
-        if *left == 0 {
-            self.done.notify_all();
-        }
-    }
-
-    fn wait(&self) {
-        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
-        while *left > 0 {
-            left = self.done.wait(left).unwrap_or_else(|e| e.into_inner());
-        }
+impl Running {
+    /// Waits for every job; how many panicked.
+    fn wait(&self) -> usize {
+        self.0.iter().count()
     }
 }
 
-/// Marks its job finished when dropped: also when the job panics, or is
-/// dropped without running.
-struct Finish(Arc<Latch>);
-
-impl Drop for Finish {
+impl Drop for Running {
     fn drop(&mut self) {
-        self.0.finish();
+        self.wait();
     }
 }
 
-/// Waits for the jobs when dropped: also when the caller's own job panics.
-struct Wait<'a>(&'a Latch);
-
-impl Drop for Wait<'_> {
-    fn drop(&mut self) {
-        self.0.wait();
+/// Senders to `n` kept workers, or to as many as could be started.
+fn workers(n: usize) -> Vec<Sender<Job<'static>>> {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    while workers.len() < n {
+        let (tx, rx) = channel::<Job>();
+        let thread = std::thread::Builder::new().name("underlay-draw".into());
+        if thread.spawn(move || rx.into_iter().for_each(|job| job())).is_err() {
+            break;
+        }
+        workers.push(tx);
     }
-}
-
-fn worker(jobs: Receiver<Job>) {
-    while let Ok(job) = jobs.recv() {
-        job();
-    }
+    workers[..n.min(workers.len())].to_vec()
 }
 
 /// Runs `jobs` at once: the first on this thread, the others on kept
 /// workers. Returns when all have finished, so they may borrow from the caller;
 /// panics (then too) when one of them did.
-pub(crate) fn run<'a>(mut jobs: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+pub(crate) fn run<'a>(mut jobs: Vec<Job<'a>>) {
     if jobs.is_empty() {
         return;
     }
     let mine = jobs.remove(0);
-    let latch = Arc::new(Latch { left: Mutex::new(jobs.len()), done: Condvar::new(), panicked: AtomicBool::new(false) });
-    let all = Wait(&latch);
-    {
-        let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-        while workers.len() < jobs.len() {
-            let (tx, rx) = channel::<Job>();
-            let started = std::thread::Builder::new().name("underlay-draw".into()).spawn(move || worker(rx));
-            if started.is_err() {
-                break;
+    let (finished, running) = channel();
+    let running = Running(running);
+    let mut workers = workers(jobs.len()).into_iter();
+    for job in jobs {
+        // one value, so that the job is gone before its sender
+        let task = (job, finished.clone());
+        let task: Job<'a> = Box::new(move || {
+            let (job, finished) = { task };
+            // caught, so the worker lives on for the next frame
+            if catch_unwind(AssertUnwindSafe(job)).is_err() {
+                let _ = finished.send(());
             }
-            workers.push(tx);
-        }
-        let mut queued = Vec::new();
-        for (i, job) in jobs.into_iter().enumerate() {
-            let finish = Finish(Arc::clone(&latch));
-            let wrapped: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
-                let finish = finish;
-                // caught, so the worker lives on for the next frame
-                if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                    finish.0.panicked.store(true, Ordering::Relaxed);
+        });
+        // SAFETY: `run` does not end, by return or by panic, before every
+        // sender is dropped (`running` waits for that), and a task drops its
+        // sender after its job: nothing a job borrows is freed while it runs.
+        let task: Job<'static> = unsafe { std::mem::transmute::<Job<'a>, Job<'static>>(task) };
+        // no worker could take it: run it here
+        match workers.next() {
+            Some(worker) => {
+                if let Err(back) = worker.send(task) {
+                    (back.0)();
                 }
-            });
-            // SAFETY: `run` does not end, by return or by panic, before the
-            // latch counts this job finished: `all` waits when dropped, and
-            // `finish` is dropped after the job, so nothing the job borrows
-            // is freed while it runs.
-            let wrapped: Job = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + 'a>, Job>(wrapped) };
-            match workers.get(i) {
-                Some(tx) => {
-                    if let Err(back) = tx.send(wrapped) {
-                        queued.push(back.0);
-                    }
-                }
-                None => queued.push(wrapped),
             }
-        }
-        drop(workers);
-        // no worker could take these: run them here
-        for job in queued {
-            job();
+            None => task(),
         }
     }
+    drop(finished);
     mine();
-    drop(all);
-    assert!(!latch.panicked.load(Ordering::Relaxed), "a drawing thread panicked");
+    assert!(running.wait() == 0, "a drawing thread panicked");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[test]
