@@ -377,9 +377,9 @@ impl Kitty {
                 };
                 if self.transfer == Transfer::Zlib {
                     let packed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 1);
-                    chunks(out, &format!("{head},o=z"), &STANDARD.encode(packed))?;
+                    chunks(out, &format!("{head},o=z"), &packed)?;
                 } else {
-                    chunks(out, &head, &STANDARD.encode(raw))?;
+                    chunks(out, &head, raw)?;
                 }
             }
         }
@@ -433,21 +433,34 @@ pub fn delete_all(out: &mut Vec<u8>) {
     out.extend_from_slice(b"\x1b_Ga=d,d=A,q=2\x1b\\");
 }
 
-fn chunks(out: &mut Vec<u8>, head: &str, data: &str) -> io::Result<()> {
-    let bytes = data.as_bytes();
-    let count = bytes.len().div_ceil(4096).max(1);
-    for (i, chunk) in bytes
-        .chunks(4096)
-        .chain(bytes.is_empty().then_some(&[][..]))
+/// `data` as base64 in 4096-character chunks, each framed as its own escape:
+/// `ESC _G <head> m=1/0; <chunk> ESC \`, the first chunk under `head`. The
+/// base64 is written straight into `out`, with no copy of the whole encoded
+/// text: a chunk is 3072 bytes (a whole number of 3s), so each chunk's base64
+/// is the same 4096 characters the whole buffer's would be.
+fn chunks(out: &mut Vec<u8>, head: &str, data: &[u8]) -> io::Result<()> {
+    const RAW: usize = 3072; // encodes to exactly 4096 base64 characters
+    let b64 = data.len().div_ceil(3) * 4;
+    let count = b64.div_ceil(4096).max(1);
+    // the escapes: "\x1b_Gm=X;" before each chunk, "\x1b\\" after it
+    out.reserve(head.len() + b64 + count * 9 + 2);
+    let mut buf = [0u8; 4096];
+    for (i, chunk) in data
+        .chunks(RAW)
+        .chain(data.is_empty().then_some(&[][..]))
         .enumerate()
     {
         let more = u8::from(i + 1 < count);
         if i == 0 {
             write!(out, "\x1b_G{head},m={more};")?;
         } else {
-            write!(out, "\x1b_Gm={more};")?;
+            out.extend_from_slice(if more == 1 { b"\x1b_Gm=1;" } else { b"\x1b_Gm=0;" });
         }
-        out.extend_from_slice(chunk);
+        // cannot fail: a chunk of at most RAW bytes encodes to at most 4096
+        let n = STANDARD
+            .encode_slice(chunk, &mut buf)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        out.extend_from_slice(&buf[..n]);
         out.extend_from_slice(b"\x1b\\");
     }
     Ok(())
@@ -664,6 +677,51 @@ mod tests {
 
     fn text(out: Vec<u8>) -> String {
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn chunked_base64_matches_one_whole_encoding() {
+        // the path that wrote the whole base64 text first
+        let old = |head: &str, data: &[u8], out: &mut Vec<u8>| {
+            let text = STANDARD.encode(data);
+            let bytes = text.as_bytes();
+            let count = bytes.len().div_ceil(4096).max(1);
+            for (i, chunk) in bytes.chunks(4096).chain(bytes.is_empty().then_some(&[][..])).enumerate() {
+                let more = u8::from(i + 1 < count);
+                if i == 0 {
+                    write!(out, "\x1b_G{head},m={more};").unwrap();
+                } else {
+                    write!(out, "\x1b_Gm={more};").unwrap();
+                }
+                out.extend_from_slice(chunk);
+                out.extend_from_slice(b"\x1b\\");
+            }
+        };
+        for len in [0, 1, 2, 3, 4, 100, 3071, 3072, 3073, 6144, 6145, 20_000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            chunks(&mut a, "a=T,f=32", &data).unwrap();
+            old("a=T,f=32", &data, &mut b);
+            assert_eq!(a, b, "len {len}");
+        }
+    }
+
+    #[test]
+    fn zlib_transfer_decodes_back_to_the_picture() {
+        let image =
+            RgbaImage::from_fn(50, 40, |x, y| image::Rgba([(x * 5) as u8, (y * 7) as u8, 90, 255]));
+        let mut out = Vec::new();
+        Kitty::new(Transfer::Zlib, 4).place(&mut out, &image, 0, 0, 10, 8, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let mut payload = String::new();
+        for part in text.split("\x1b_G").skip(1) {
+            let (head, rest) = part.split_once(';').unwrap();
+            assert!(head.contains("o=z"), "{head}");
+            payload.push_str(rest.split("\x1b\\").next().unwrap());
+        }
+        let packed = STANDARD.decode(payload).unwrap();
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&packed).unwrap();
+        assert_eq!(raw, image.as_raw().as_slice());
     }
 
     #[test]
