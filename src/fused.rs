@@ -32,22 +32,17 @@ impl Fused {
         // left and right letters are the same glyphs
         let upper = cell.1 / 2;
         let heights = [upper, cell.1 - upper];
-        if cell.0 != 2 || upper == 0 || heights[1] as usize > MAX_ROWS || lift.fract() != 0.0 || !(0.0..=255.0).contains(&lift) {
+        if cell.0 != 2 || upper == 0 || heights[1] as usize > MAX_ROWS {
             return None;
         }
+        // (no addend: the multiply below keeps only the high half)
+        let (mul, 0, lift) = crate::layers::whole_tones(gain, lift)? else { return None };
         let ink = heights.map(|h| {
             let glyphs = crate::layers::mini_glyphs(1, h, 2);
             // a glyph one pixel wide: its bytes are its rows
             (0..h as usize).map(|dy| std::array::from_fn(|i| glyphs.get(i).map_or(0, |g| g.as_raw()[dy]))).collect::<Vec<_>>()
         });
-        // the mini colour as integer arithmetic: a multiplier that gives
-        // every entry of its table
-        let by_sum = |s: u32| ((s as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8;
-        let li = lift as u32;
-        let guess = (f64::from(gain) * 32768.0).round() as u32;
-        let mul = (guess.saturating_sub(16)..guess + 16)
-            .find(|&a| a < 65536 && (0..511u32).all(|s| (((s * a) >> 16) + li).min(255) as u8 == by_sum(s)))?;
-        Some(Fused { ink, mul: mul as u16, lift: li as u16, cell_h: cell.1 as usize, upper: upper as usize })
+        Some(Fused { ink, mul: mul as u16, lift: lift as u16, cell_h: cell.1 as usize, upper: upper as usize })
     }
 
     /// Draws the layer (`width` = 2 x cols pixels, `bands` bands of

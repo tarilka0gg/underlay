@@ -7,10 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - Pictures cost much less CPU, with the same bytes: Braille layers about 80 %
-  less than 0.3.0, half-size letters, the text styles and the `image` style
-  about half, a photo shrunk for the `image` style 80 %.
+  less than 0.3.0, half-size letters about two thirds (partly transparent
+  pictures less), the text styles and the `image` style about half, a photo
+  shrunk for the `image` style 80 %.
 - Video in finer letters is drawn a row of cells at a time, without samples of
-  the whole frame: about half the CPU, and 3 to 9 MB less memory.
+  the whole frame: about a quarter of the CPU, and 3 to 9 MB less memory.
 - Plain loops that the compiler vectorizes, in place of most code written for
   AVX2 by hand. That stays only where it is several times faster: letters one
   pixel wide (4x video) and enlarging video.

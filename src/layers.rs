@@ -77,6 +77,24 @@ pub(crate) fn mini_tone(sum: u32, gain: f32, lift: f32) -> u8 {
     ((sum as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8
 }
 
+/// [`mini_tone`] in whole numbers, which vectorizes: a multiplier, an addend
+/// and a lift for [`whole_tone`] that give every sum's tone. None where there
+/// are none. (The addend is for 1.3 / 30, which no multiplier alone gives.)
+pub(crate) fn whole_tones(gain: f32, lift: f32) -> Option<(u32, u32, u32)> {
+    if lift.fract() != 0.0 || !(0.0..=255.0).contains(&lift) {
+        return None;
+    }
+    let guess = (f64::from(gain) * 32768.0).round() as u32;
+    let near = guess.saturating_sub(16)..guess.saturating_add(16).min(65536);
+    let mut all = [0, 128].into_iter().flat_map(|add| near.clone().map(move |mul| (mul, add, lift as u32)));
+    all.find(|&whole| (0..511).all(|sum| whole_tone(sum, whole) == mini_tone(sum, gain, lift)))
+}
+
+#[inline(always)]
+fn whole_tone(sum: u32, (mul, add, lift): (u32, u32, u32)) -> u8 {
+    (((sum * mul + add) >> 16) + lift).min(255) as u8
+}
+
 /// RGBA pixels to draw a layer into: an image's own, or memory shared with
 /// the terminal.
 pub(crate) struct Canvas<'a> {
@@ -160,51 +178,11 @@ fn scale(c: [f32; 3], gain: f32, lift: f32) -> [u8; 3] {
     c.map(|v| (v * gain + lift).clamp(0.0, 255.0) as u8)
 }
 
-fn rgb_word(c: [u8; 3]) -> u32 {
-    u32::from(c[0]) | u32::from(c[1]) << 8 | u32::from(c[2]) << 16
-}
-
-/// One letter of a letter row, as picked from its samples.
-#[derive(Clone, Copy)]
-struct Letter {
-    /// For its first pixel row and for the others.
-    colour: [u32; 2],
-    /// The two samples' alphas added: 510 when opaque, 0 when blank.
-    weight: u16,
-    /// Its place in the atlas, 0 blank.
-    glyph: u8,
-}
-
-/// The alphas of one quarter of a cell's glyphs, by pixel row, then letter.
-/// Each row of a letter is padded to blocks of four pixels, so that painting a
-/// narrow one is a single 16-byte store.
-struct Ink {
-    blocks: Vec<[u8; 4]>,
-    /// Blocks in a letter's row: what the wider letter of the cell needs.
-    wide: usize,
-}
-
-impl Ink {
-    fn new(glyphs: &[GrayImage], wide: usize) -> Ink {
-        let (width, height) = (glyphs[0].width() as usize, glyphs[0].height() as usize);
-        let rows = (0..height).flat_map(|y| glyphs.iter().map(move |g| &g.as_raw()[y * width..][..width]));
-        let alpha = |row: &[u8], x: usize| row.get(x).copied().unwrap_or(0);
-        let blocks = rows.flat_map(|row| (0..wide).map(move |b| std::array::from_fn(|i| alpha(row, b * 4 + i))));
-        Ink { blocks: blocks.collect(), wide }
-    }
-
-    /// Pixel row `dy` of every letter.
-    fn row(&self, dy: usize) -> &[[u8; 4]] {
-        let n = atlas::MINI_CHARS * self.wide;
-        &self.blocks[dy * n..][..n]
-    }
-}
-
 /// A letter's lit pixels of one row into `out`, which starts at its left
 /// edge. See-through samples dim them.
-fn paint(out: &mut [u8], ink: &[[u8; 4]], colour: u32, weight: u16) {
+fn paint(out: &mut [u8], ink: &[u8], colour: u32, weight: u16) {
     let cover = f32::from(weight) * (0.5 / 255.0);
-    for (pixel, &a) in out.as_chunks_mut().0.iter_mut().zip(ink.as_flattened()) {
+    for (pixel, &a) in out.as_chunks_mut().0.iter_mut().zip(ink) {
         if a != 0 {
             let alpha = if weight == 510 { a } else { (f32::from(a) * cover) as u8 };
             *pixel = (colour | u32::from(alpha) << 24).to_le_bytes();
@@ -226,150 +204,250 @@ also_avx2! {
     }
 }
 
-/// `block` at `at`: every letter is at most a few blocks of four pixels, stored
-/// whole, and the next letter overwrites what is too much.
-#[inline(always)]
-fn store<T: Copy>(row: &mut [T], at: usize, block: [T; 4]) {
-    if let Some(to) = row[at..].first_chunk_mut() {
-        *to = block;
+also_avx2! {
+    /// Each letter's glyph by brightness (0 blank) and weight, its two samples'
+    /// alphas added: 510 when opaque, 0 when there is nothing.
+    fn pick_glyphs(glyph: &mut [u8], weight: &mut [u16], above: &[[u8; 4]], below: &[[u8; 4]], luma: &[f32], luma_below: &[f32]) {
+        for (w, (p, q)) in weight.iter_mut().zip(above.iter().zip(below)) {
+            *w = u16::from(p[3]) + u16::from(q[3]);
+        }
+        let levels = luma.iter().zip(luma_below);
+        for (glyph, (&weight, (&a, &b))) in glyph.iter_mut().zip(weight.iter().zip(levels)) {
+            // luma(mean colour) x coverage is the mean of the samples' luma x
+            // alpha. Through i32: a cast to an unsigned type is much slower.
+            let index = (((a + b) * 0.5 * atlas::MINI_CHARS as f32) as i32).clamp(0, atlas::MINI_CHARS as i32 - 1);
+            *glyph = if weight == 0 { 0 } else { index as u8 };
+        }
+    }
+}
+
+also_avx2! {
+    /// [`whole_tone`] of each channel of two rows of samples, byte by byte.
+    /// (The fourth byte is no channel; [`Mini::spread`] and `paint` leave it
+    /// out.)
+    fn whole_tone_rows(colour: &mut [[u8; 4]], above: &[[u8; 4]], below: &[[u8; 4]], whole: (u32, u32, u32)) {
+        let sums = above.as_flattened().iter().zip(below.as_flattened());
+        for (colour, (&p, &q)) in colour.as_flattened_mut().iter_mut().zip(sums) {
+            *colour = whole_tone(u32::from(p) + u32::from(q), whole);
+        }
     }
 }
 
 /// One thread's working memory, kept from band to band.
 #[derive(Default)]
 struct Scratch {
-    /// The letters of one letter row.
-    letters: Vec<Letter>,
+    /// The letters of one letter row: place in the atlas, weight
+    /// ([`pick_glyphs`]), and colour for the first pixel row and the others.
+    glyph: Vec<u8>,
+    weight: Vec<u16>,
+    shade: [Vec<[u8; 4]>; 2],
+    /// Each cell's two glyphs as one number, `left << 4 | right`.
+    pairs: Vec<u8>,
     /// Each pixel's letter colour, and its glyph alpha in one pixel row.
     colour: Vec<u32>,
     ink: Vec<u8>,
 }
 
+/// Cells up to this wide are drawn two letters at a time.
+const NARROW: usize = 16;
+
 /// What every band of a mini layer is drawn with.
 struct Mini {
     /// `[lower][right]`.
-    ink: [[Ink; 2]; 2],
+    glyphs: [[atlas::Glyphs; 2]; 2],
+    /// `[lower][pixel row][left << 4 | right]`: that row of two letters side by
+    /// side. Empty for cells wider than [`NARROW`] or too narrow for two.
+    rows: [Vec<[[u8; NARROW]; 256]>; 2],
     cell: (usize, usize),
-    /// [`mini_tone`] of every sum.
-    tone: [u8; 511],
     gain: f32,
     lift: f32,
+    /// [`whole_tones`] of the two.
+    whole: Option<(u32, u32, u32)>,
+}
+
+/// Pixel row `dy` of a glyph.
+fn glyph_row(glyph: &GrayImage, dy: usize) -> &[u8] {
+    let width = glyph.width() as usize;
+    &glyph.as_raw()[dy * width..][..width]
 }
 
 impl Mini {
-    /// The letters of one letter row from their samples: the upper ones or the
-    /// `lower` ones. A letter covers two samples, one under the other.
-    fn pick(&self, lower: usize, px: &[[u8; 4]], luma: &[f32], letters: &mut Vec<Letter>) {
-        let across = px.len() / PER_Y;
-        let (top, bottom) = (lower * 2 * across..(lower * 2 + 1) * across, (lower * 2 + 1) * across..(lower * 2 + 2) * across);
-        let samples = px[top.clone()].iter().zip(&px[bottom.clone()]).zip(luma[top].iter().zip(&luma[bottom]));
-        // a cell four pixels high has a pixel row for every sample: each row
-        // takes its own sample's colour, and the picture keeps every row
-        let split = self.cell.1 == 4;
-        letters.clear();
-        letters.extend(samples.map(|((&p, &q), (&above, &below))| {
-            // luma(mean colour) x coverage is the mean of the samples' luma x
-            // alpha
-            let level = (above + below) * 0.5;
-            // through i32: a cast to an unsigned type is much slower
-            let index = ((level * atlas::MINI_CHARS as f32) as i32).clamp(0, atlas::MINI_CHARS as i32 - 1);
-            let weight = u16::from(p[3]) + u16::from(q[3]);
-            let tone = |i: u8, j: u8| self.tone[usize::from(i) + usize::from(j)];
-            let both = |p: [u8; 4], q: [u8; 4]| rgb_word([tone(p[0], q[0]), tone(p[1], q[1]), tone(p[2], q[2])]);
-            let colour = if split {
-                [both(p, p), both(q, q)]
-            } else if p[3] == q[3] {
-                [both(p, q); 2]
-            } else {
-                let (a, b) = (f32::from(p[3]), f32::from(q[3]));
-                let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / (a + b);
-                [rgb_word(scale([mix(0), mix(1), mix(2)], self.gain, self.lift)); 2]
-            };
-            Letter { colour, weight, glyph: if weight == 0 { 0 } else { index as u8 } }
-        }));
-    }
-
-    /// Every letter that starts in a row of `width` pixels: where, and which
-    /// of the two in its cell.
-    fn places<'a>(&self, letters: &'a [Letter], width: usize) -> impl Iterator<Item = (usize, usize, &'a Letter)> {
-        let (cell_w, half) = (self.cell.0, (self.cell.0 / 2).max(1));
-        let places = letters.iter().enumerate().map(move |(i, letter)| (i / 2 * cell_w + i % 2 * half, i % 2, letter));
-        places.take_while(move |p| p.0 < width)
-    }
-
-    /// Lays one pixel row of every letter's `wide` blocks side by side into
-    /// `ink` (and their colours into `colour`); whether any is see-through.
-    #[inline(always)]
-    fn gather(&self, wide: usize, pairs: &[[Letter; 2]], of: [&[[u8; 4]]; 2], mut colour: Option<(usize, &mut [u32])>, ink: &mut [u8]) -> bool {
-        let half = self.cell.0 / 2;
-        let mut see_through = false;
-        for (i, pair) in pairs.iter().enumerate() {
-            for (right, letter) in pair.iter().enumerate() {
-                let at = i * self.cell.0 + right * half;
-                let blocks = &of[right][usize::from(letter.glyph) * wide..][..wide];
-                for (block, &four) in blocks.iter().enumerate() {
-                    store(ink, at + block * 4, four);
-                    if let Some((row, colour)) = &mut colour {
-                        store(colour, at + block * 4, [letter.colour[*row]; 4]);
+    fn new(cell: (u32, u32), gain: f32, lift: f32) -> Mini {
+        let glyphs = quarters(cell);
+        let rows = [0, 1].map(|lower| {
+            let [left, right] = &glyphs[lower];
+            let height = if (2..=NARROW as u32).contains(&cell.0) { left[0].height() } else { 0 };
+            let row = |dy| {
+                let mut two = [[0; NARROW]; 256];
+                for (l, left) in left.iter().enumerate() {
+                    for (r, right) in right.iter().enumerate() {
+                        let (left, right) = (glyph_row(left, dy), glyph_row(right, dy));
+                        two[l << 4 | r][..left.len()].copy_from_slice(left);
+                        two[l << 4 | r][left.len()..][..right.len()].copy_from_slice(right);
                     }
                 }
-                see_through |= letter.weight % 510 != 0;
+                two
+            };
+            (0..height as usize).map(row).collect()
+        });
+        Mini { glyphs, rows, cell: (cell.0 as usize, cell.1 as usize), gain, lift, whole: whole_tones(gain, lift) }
+    }
+
+    /// [`mini_tone`] of each channel of two rows of samples.
+    fn tones(&self, colour: &mut [[u8; 4]], above: &[[u8; 4]], below: &[[u8; 4]]) {
+        if let Some(whole) = self.whole {
+            return whole_tone_rows(colour, above, below, whole);
+        }
+        for (colour, (p, q)) in colour.iter_mut().zip(above.iter().zip(below)) {
+            *colour = std::array::from_fn(|k| mini_tone(u32::from(p[k]) + u32::from(q[k]), self.gain, self.lift));
+        }
+    }
+
+    /// The letters of one letter row from their samples: the upper ones or the
+    /// `lower` ones. A letter covers two samples, one under the other.
+    fn pick(&self, lower: usize, px: &[[u8; 4]], luma: &[f32], s: &mut Scratch) {
+        let across = px.len() / PER_Y;
+        let (top, bottom) = (lower * 2 * across..(lower * 2 + 1) * across, (lower * 2 + 1) * across..(lower * 2 + 2) * across);
+        let (above, below) = (&px[top.clone()], &px[bottom.clone()]);
+        s.glyph.resize(across, 0);
+        s.weight.resize(across, 0);
+        s.shade.iter_mut().for_each(|shade| shade.resize(across, [0; 4]));
+        pick_glyphs(&mut s.glyph, &mut s.weight, above, below, &luma[top], &luma[bottom]);
+        let [first, second] = &mut s.shade;
+        // a cell four pixels high has a pixel row for every sample: each row
+        // takes its own sample's colour, and the picture keeps every row
+        if self.cell.1 == 4 {
+            self.tones(first, above, above);
+            self.tones(second, below, below);
+            return;
+        }
+        self.tones(first, above, below);
+        // where the two differ in alpha, their colours count by it
+        for (colour, (p, q)) in first.iter_mut().zip(above.iter().zip(below)) {
+            if p[3] != q[3] {
+                let (a, b) = (f32::from(p[3]), f32::from(q[3]));
+                let mix = |k: usize| (f32::from(p[k]) * a + f32::from(q[k]) * b) / (a + b);
+                let [r, g, b] = scale([mix(0), mix(1), mix(2)], self.gain, self.lift);
+                *colour = [r, g, b, 0];
             }
         }
-        see_through
+        second.copy_from_slice(first);
+    }
+
+    /// Each pixel's letter colour into `colour`, for `cells` cells.
+    fn spread(&self, shade: &[[u8; 4]], cells: usize, colour: &mut [u32]) {
+        let (cell_w, half) = (self.cell.0, self.cell.0 / 2);
+        let rgb = |c: [u8; 4]| u32::from_le_bytes(c) & 0x00FF_FFFF;
+        let cells = shade.as_chunks::<2>().0[..cells].iter().map(|two| two.map(rgb)).enumerate();
+        if cell_w <= NARROW {
+            // whole stores, what is too much is overwritten by the next cell
+            for (i, [left, right]) in cells {
+                let two = &mut colour[i * cell_w..][..NARROW];
+                two[..NARROW / 2].fill(left);
+                two[half..][..NARROW / 2].fill(right);
+            }
+        } else {
+            for (i, [left, right]) in cells {
+                let two = &mut colour[i * cell_w..][..cell_w];
+                two[..half].fill(left);
+                two[half..].fill(right);
+            }
+        }
+    }
+
+    /// Pixel row `dy` of the letters, `lower` or not, of `cells` cells into `ink`.
+    fn gather(&self, lower: usize, dy: usize, s: &mut Scratch, cells: usize) {
+        let (cell_w, half) = (self.cell.0, self.cell.0 / 2);
+        if let Some(two) = self.rows[lower].get(dy) {
+            for (i, &pair) in s.pairs[..cells].iter().enumerate() {
+                if let Some(to) = s.ink[i * cell_w..].first_chunk_mut() {
+                    *to = two[usize::from(pair)];
+                }
+            }
+        } else {
+            for (i, pair) in s.glyph.as_chunks::<2>().0[..cells].iter().enumerate() {
+                for (right, &glyph) in pair.iter().enumerate() {
+                    let row = glyph_row(&self.glyphs[lower][right][usize::from(glyph)], dy);
+                    s.ink[i * cell_w + right * half..][..row.len()].copy_from_slice(row);
+                }
+            }
+        }
+    }
+
+    /// Dims the ink of see-through letters in `cells` cells, as `paint` does.
+    fn dim(&self, s: &mut Scratch, cells: usize) {
+        let half = self.cell.0 / 2;
+        for (i, &weight) in s.weight[..cells * 2].iter().enumerate() {
+            if weight % 510 != 0 {
+                let (at, wide) = (i / 2 * self.cell.0 + i % 2 * half, if i % 2 == 0 { half } else { self.cell.0 - half });
+                let cover = f32::from(weight) * (0.5 / 255.0);
+                for a in &mut s.ink[at..at + wide] {
+                    *a = (f32::from(*a) * cover) as u8;
+                }
+            }
+        }
+    }
+
+    /// The letters that start in a row of `width` pixels and, if `dim_only`,
+    /// have see-through samples: paints pixel row `dy` of each over `out`.
+    fn paint_over(&self, lower: usize, dy: usize, s: &Scratch, width: usize, dim_only: bool, out: &mut [u8]) {
+        let (cell_w, half) = (self.cell.0, (self.cell.0 / 2).max(1));
+        let shade = &s.shade[dy.min(1)];
+        for (i, (&glyph, &weight)) in s.glyph.iter().zip(&s.weight).enumerate() {
+            let at = i / 2 * cell_w + i % 2 * half;
+            if at >= width {
+                break;
+            }
+            if !dim_only || weight % 510 != 0 {
+                let row = glyph_row(&self.glyphs[lower][i % 2][usize::from(glyph)], dy);
+                paint(&mut out[at * 4..], row, u32::from_le_bytes(shade[i]) & 0x00FF_FFFF, weight);
+            }
+        }
     }
 
     /// One row of cells into `out` (`width` pixels across, at most a cell
     /// high) from its four rows of samples.
-    fn band(&self, px: &[[u8; 4]], luma: &[f32], width: usize, out: &mut [u8], scratch: &mut Scratch, premul: bool) {
-        let Scratch { letters, colour, ink } = scratch;
+    fn band(&self, px: &[[u8; 4]], luma: &[f32], width: usize, out: &mut [u8], s: &mut Scratch, premul: bool) {
         // where the letters end; right of that stays blank
         let end = (px.len() / PER_Y / PER_X * self.cell.0).min(width);
+        let cells = end.div_ceil(self.cell.0);
         // in a cell one pixel wide letters overlap: there each is painted on
         // its own, over the ones before
         let overlap = self.cell.0 < 2;
-        // room for the last letter's whole blocks
-        colour.resize(width + self.cell.0 + 8, 0);
-        ink.resize(width + self.cell.0 + 8, 0);
+        // room for the last cell's whole stores
+        s.colour.resize(width + self.cell.0 + NARROW, 0);
+        s.ink.resize(width + self.cell.0 + NARROW, 0);
         let mut rows = out.chunks_exact_mut(width * 4);
-        for (lower, glyphs) in self.ink.iter().enumerate() {
-            self.pick(lower, px, luma, letters);
+        for lower in 0..2 {
+            self.pick(lower, px, luma, s);
+            s.pairs.clear();
+            s.pairs.extend(s.glyph.as_chunks::<2>().0.iter().map(|&[left, right]| left << 4 | right));
+            let see_through = s.weight.iter().fold(false, |any, &w| any | (w % 510 != 0));
             let height = if lower == 0 { (self.cell.1 / 2).max(1) } else { usize::MAX };
             for (dy, out) in rows.by_ref().take(height).enumerate() {
-                let of = [glyphs[0].row(dy), glyphs[1].row(dy)];
-                let wide = glyphs[0].wide;
-                let ink_of = |right: usize, l: &Letter| &of[right][usize::from(l.glyph) * wide..][..wide];
-                // not premultiplied as it is composed
-                let mut plain = overlap;
                 if overlap {
                     out.fill(0);
-                    for (at, right, l) in self.places(letters, width) {
-                        paint(&mut out[at * 4..], ink_of(right, l), l.colour[dy.min(1)], l.weight);
-                    }
+                    self.paint_over(lower, dy, s, width, false, out);
                 } else {
-                    let pairs = &letters.as_chunks::<2>().0[..end.div_ceil(self.cell.0)];
                     // the colours stay the same down the letters, but for the
-                    // second row of `split`
-                    let shade = (dy < 2).then_some((dy, &mut colour[..]));
-                    // with the block count known, each letter is a few plain
-                    // stores: several times faster than a loop over blocks
-                    let see_through = match glyphs[0].wide {
-                        1 => self.gather(1, pairs, of, shade, ink),
-                        2 => self.gather(2, pairs, of, shade, ink),
-                        wide => self.gather(wide, pairs, of, shade, ink),
-                    };
-                    plain = see_through;
-                    // see-through letters are painted again, over the row,
-                    // which is then premultiplied as a whole
-                    compose(&mut out[..end * 4], colour, ink, premul && !see_through);
+                    // second row of a cell four high
+                    if dy == 0 || (dy == 1 && self.cell.1 == 4) {
+                        self.spread(&s.shade[dy], cells, &mut s.colour);
+                    }
+                    self.gather(lower, dy, s, cells);
+                    // see-through letters: dimmed beforehand if premultiplied,
+                    // else painted again, which keeps the colour of a pixel
+                    // dimmed to nothing
+                    if see_through && premul {
+                        self.dim(s, cells);
+                    }
+                    compose(&mut out[..end * 4], &s.colour, &s.ink, premul);
                     out[end * 4..].fill(0);
-                    if see_through {
-                        for (at, right, l) in self.places(letters, width).filter(|p| p.2.weight % 510 != 0) {
-                            paint(&mut out[at * 4..], ink_of(right, l), l.colour[dy.min(1)], l.weight);
-                        }
+                    if see_through && !premul {
+                        self.paint_over(lower, dy, s, width, true, out);
                     }
                 }
-                if premul && plain {
+                if premul && overlap {
                     premultiply(out);
                 }
             }
@@ -459,16 +537,7 @@ fn draw_mini(source: Source, canvas: Canvas, cell: (u32, u32), (gain, lift): (f3
     if band == 0 {
         return;
     }
-    let mini = Mini {
-        ink: quarters(cell).map(|row| {
-            let wide = row[1][0].width().div_ceil(4) as usize;
-            row.map(|glyphs| Ink::new(&glyphs, wide))
-        }),
-        cell: (cell.0 as usize, cell.1 as usize),
-        tone: std::array::from_fn(|sum| mini_tone(sum as u32, gain, lift)),
-        gain,
-        lift,
-    };
+    let mini = Mini::new(cell, gain, lift);
     let bands = source.rows().min(canvas.height.div_ceil(cell.1 as usize));
     let drawn = (bands * band).min(canvas.buf.len());
     let (drawn, below) = canvas.buf.split_at_mut(drawn);
@@ -741,6 +810,24 @@ mod tests {
             };
             same(&format!("picture case {i}"), size, reference, |canvas| picture(&source, canvas, full));
         }
+    }
+
+    /// The library's colours go in whole numbers, others may not; both ways
+    /// give [`mini_tone`].
+    #[test]
+    fn whole_tones_are_the_tones() {
+        for (gain, lift) in [MINI_COLOUR, (1.3, 30.0), (1.2, 20.0)] {
+            assert!(whole_tones(gain, lift).is_some(), "{gain} {lift}");
+        }
+        for (gain, lift) in [MINI_COLOUR, (1.3, 30.0), (1.2, 20.0), (1.4, 30.0), (0.0, 0.0), (2.5, 3.0), (1.0, 0.5), (-1.0, 9.0)] {
+            if let Some(whole) = whole_tones(gain, lift) {
+                for sum in 0..511 {
+                    assert_eq!(whole_tone(sum, whole), mini_tone(sum, gain, lift), "{gain} {lift} {sum}");
+                }
+            }
+        }
+        assert_eq!(whole_tones(2.5, 3.0), None);
+        assert_eq!(whole_tones(1.0, 0.5), None);
     }
 
     /// Video drawn band by band is what its samples draw.

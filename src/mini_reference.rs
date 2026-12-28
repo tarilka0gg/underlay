@@ -225,6 +225,11 @@ fn fast_mini_draws_the_same_bytes() {
         (100, 30, (5, 11), 100, 30, true),
         // a layer taller than the picture: blank rows below
         (40, 6, (2, 5), 40, 9, false),
+        // the widest cell drawn two letters at a time, the next one, and
+        // letters that overlap, all see-through
+        (19, 6, (16, 9), 18, 6, true),
+        (19, 6, (17, 9), 18, 6, true),
+        (33, 9, (1, 4), 33, 9, true),
     ];
     for (i, &(cols, rows, cell, lc, lr, alpha)) in cases.iter().enumerate() {
         let s = test_samples(cols, rows, i as u32 + 1, alpha);
