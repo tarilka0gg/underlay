@@ -22,9 +22,6 @@ All notable changes to this project are documented here. The format follows
 - `cargo run --release --example bench`: CPU, wall time and peak memory of
   every style, and a hash of what was drawn. It replaces `bench_mini`.
 
-### Fixed
-- `underlay --bench` measures every style over the same picture.
-
 ## [0.3.0] - 2026-12-23
 
 ### Added
