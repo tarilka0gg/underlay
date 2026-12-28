@@ -6,8 +6,6 @@ use super::*;
 /// Half-size letters, 2x2 per cell, picked by brightness; colour `gain * c + lift`.
 /// An odd cell's spare column goes to the right letter and its spare row to
 /// the lower one, so the letters cover the whole cell at every cell size.
-/// Each row of cells is its own band of pixels, so big layers are drawn on
-/// several threads.
 pub(crate) fn mini_ref(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32, lift: f32) {
     let (gw, gh) = ((cell.0 / 2).max(1), (cell.1 / 2).max(1));
     // [lower][right]: the left/upper letter is the half cell rounded down,
@@ -138,28 +136,9 @@ pub(crate) fn mini_ref(s: &Samples, canvas: Canvas, cell: (u32, u32), gain: f32,
             }
         }
     };
-    let bands: Vec<&mut [u8]> = canvas.buf[..width * height * 4].chunks_mut(band).take(cell_rows).collect();
-    let threads = workers(width * cell.1 as usize * bands.len());
-    if threads <= 1 {
-        for (r, buf) in bands.into_iter().enumerate() {
-            draw_row(r, buf);
-        }
-        return;
+    for (r, buf) in canvas.buf.chunks_mut(band).take(cell_rows).enumerate() {
+        draw_row(r, buf);
     }
-    let per = bands.len().div_ceil(threads);
-    let mut bands = bands.into_iter().enumerate().collect::<Vec<_>>();
-    let draw_row = &draw_row;
-    let mut jobs: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::new();
-    while !bands.is_empty() {
-        let rest = bands.split_off(per.min(bands.len()));
-        let mine = std::mem::replace(&mut bands, rest);
-        jobs.push(Box::new(move || {
-            for (r, buf) in mine {
-                draw_row(r, buf);
-            }
-        }));
-    }
-    crate::workers::run(jobs);
 }
 
 /// Samples with smooth gradients, hard edges, dark areas, and (with `alpha`)
@@ -219,8 +198,7 @@ fn premultiplied_is_the_reference_premultiplied() {
     let size = (60 * 9, 20 * 20);
     let mut layer = vec![0u8; size.0 * size.1 * 4 + 4];
     mini(&s, Canvas::new(&mut layer[1..], size.0 as u32, size.1 as u32), (9, 20), 1.4, 30.0, false);
-    let want: Vec<u8> = layer[1..size.0 * size.1 * 4 + 1]
-        .chunks_exact(4)
+    let want: Vec<u8> = layer[1..size.0 * size.1 * 4 + 1].as_chunks::<4>().0.iter()
         .flat_map(|p| premultiplied(u32::from(p[0]) | u32::from(p[1]) << 8 | u32::from(p[2]) << 16, u32::from(p[3])).to_le_bytes())
         .collect();
     assert!(want.iter().any(|&v| v != 0));
@@ -259,47 +237,3 @@ fn fast_mini_draws_the_same_bytes() {
         }
     }
 }
-
-/// `cargo test --release mini_time -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn mini_time() {
-    let s = test_samples(848, 212, 7, false);
-    let picture = s.to_image();
-    let (cell, size) = ((2, 5), (848 * 2, 212 * 5));
-    let mut buf = vec![0u8; size.0 as usize * size.1 as usize * 4];
-    // process CPU time, so the threads' overhead counts
-    let cpu = || {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let f: Vec<u64> = stat.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|v| v.parse().unwrap()).collect();
-        std::time::Duration::from_millis((f[0] + f[1]) * 10)
-    };
-    let threads: Option<usize> = std::env::var("MINI_THREADS").ok().map(|v| v.parse().unwrap());
-    FORCE_THREADS.with(|t| t.set(threads));
-    for round in 0..3 {
-        let (c, n) = (cpu(), 200);
-        for _ in 0..n {
-            buf.fill(0);
-            mini_ref(&s, Canvas::new(&mut buf, size.0, size.1), cell, 1.4, 30.0);
-        }
-        let old = (cpu() - c) / n;
-        let c = cpu();
-        for _ in 0..n {
-            buf.fill(0);
-            mini(&s, Canvas::new(&mut buf, size.0, size.1), cell, 1.4, 30.0, std::env::var("PREMUL").is_ok());
-        }
-        let now = (cpu() - c) / n;
-        let c = cpu();
-        for _ in 0..n {
-            buf.fill(0);
-            std::hint::black_box(&mut buf);
-        }
-        let zero = (cpu() - c) / n;
-        let c = cpu();
-        for _ in 0..n {
-            std::hint::black_box(Samples::from_rgba(&picture, 848, 212, 0, 0));
-        }
-        eprintln!("round {round}: cpu a frame before {old:?}  now {now:?}  (zeroing alone {zero:?}; making the samples {:?})", (cpu() - c) / n);
-    }
-}
-

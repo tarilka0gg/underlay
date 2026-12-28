@@ -76,6 +76,11 @@ pub struct Frame {
 /// Draw `picture` in `style` over a `cols` x `rows` cell area. The picture keeps
 /// its aspect and is centred; cells outside it stay blank.
 pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
+    // the image style draws the picture itself: samples would only resize
+    // and scan it a second time
+    if style == Style::Image {
+        return draw(None, Some(picture), style, options, None);
+    }
     let cell = (options.cell.0.max(1), options.cell.1.max(1));
     let samples = Samples::new(
         picture,
@@ -83,7 +88,7 @@ pub fn render(picture: &RgbaImage, style: Style, options: &Options) -> Frame {
         usize::from(options.rows),
         cell,
     );
-    draw(&samples, Some(picture), style, options, None)
+    draw(Some(&samples), Some(picture), style, options, None)
 }
 
 /// Draw samples you made yourself ([`Samples::from_fn`]) in `style`. The grid size
@@ -97,16 +102,18 @@ pub fn render_samples(samples: &Samples, style: Style, options: &Options) -> Fra
     };
     if style == Style::Image {
         let picture = samples.to_image();
-        return draw(samples, Some(&picture), style, &options, None);
+        return draw(None, Some(&picture), style, &options, None);
     }
-    draw(samples, None, style, &options, None)
+    draw(Some(samples), None, style, &options, None)
 }
 
-fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &Options, mut into: Option<&mut [u8]>) -> Frame {
+fn draw(samples: Option<&Samples>, picture: Option<&RgbaImage>, style: Style, options: &Options, mut into: Option<&mut [u8]>) -> Frame {
     let (cols, rows) = (usize::from(options.cols), usize::from(options.rows));
     // per-cell means: only styles with text (or the letters layer) read them
-    let cells = (!matches!(style, Style::Mini | Style::Image)).then(|| Cells::new(samples));
+    let cells = (!matches!(style, Style::Mini | Style::Image))
+        .then(|| Cells::new(samples.expect("styles with text have samples")));
     let cells = || cells.as_ref().expect("styles with text have cells");
+    let samples = || samples.expect("a layered style has samples");
     let text = match style {
         Style::Mini | Style::Image => vec![Cell::BLANK; cols * rows],
         _ => style_text(cells(), style),
@@ -115,8 +122,17 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
     let picture_size = picture.map(RgbaImage::dimensions);
     let layer = layer_cell(style, picture_size, options).map(|c| {
         let (iw, ih) = (cols as u32 * c.0, u32::from(layer_rows) * c.1);
-        // the caller's buffer, or one of our own that becomes the frame's layer
-        let mut own = into.is_none().then(|| crate::pool::take(&crate::pool::BYTES, iw as usize * ih as usize * 4));
+        let pixels = iw as usize * ih as usize * 4;
+        // the caller's buffer, or one of our own that becomes the frame's
+        // layer: the mini styles overwrite every pixel, so theirs need not
+        // be zeroed first
+        let mut own = into.is_none().then(|| {
+            if draws_every_pixel(style) {
+                crate::pool::take_dirty(&crate::pool::BYTES, pixels)
+            } else {
+                crate::pool::take(&crate::pool::BYTES, pixels)
+            }
+        });
         let target = match (&mut into, &mut own) {
             (Some(given), _) => &mut **given,
             (None, Some(own)) => &mut own[..],
@@ -125,11 +141,11 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
         let canvas = layers::Canvas::new(target, iw, ih);
         let full = (cols as u32 * c.0, rows as u32 * c.1);
         match style {
-            Style::OverBraille => layers::braille(samples, canvas, c, 0.6),
-            Style::EdgeBraille => layers::braille(samples, canvas, c, 0.9),
+            Style::OverBraille => layers::braille(samples(), canvas, c, 0.6),
+            Style::EdgeBraille => layers::braille(samples(), canvas, c, 0.9),
             Style::OverMini | Style::EdgeMini | Style::Mini => {
                 let (gain, lift) = mini_colour(style).expect("a mini style");
-                layers::mini(samples, canvas, c, gain, lift, options.premultiplied);
+                layers::mini(samples(), canvas, c, gain, lift, options.premultiplied);
             }
             Style::BrailleLetters => layers::letters(cells(), canvas, c, 0.55),
             Style::Image => {
@@ -140,7 +156,7 @@ fn draw(samples: &Samples, picture: Option<&RgbaImage>, style: Style, options: &
         }
         // the mini styles draw premultiplied pixels themselves
         if options.premultiplied && !draws_every_pixel(style) {
-            layers::premultiply(&mut target[..iw as usize * ih as usize * 4]);
+            layers::premultiply(&mut target[..pixels]);
         }
         own.map(|own| RgbaImage::from_raw(iw, ih, own).expect("buffer of the image's size"))
     });
@@ -209,8 +225,11 @@ pub fn layer_size_for(style: Style, options: &Options) -> Option<(u32, u32)> {
 /// is neither allocated nor copied. The returned frame has no `layer`.
 pub fn render_samples_into(samples: &Samples, style: Style, options: &Options, layer: &mut [u8]) -> Frame {
     let options = Options { cols: samples.cols() as u16, rows: samples.rows() as u16, ..*options };
-    let picture = (style == Style::Image).then(|| samples.to_image());
-    draw(samples, picture.as_ref(), style, &options, Some(layer))
+    if style == Style::Image {
+        let picture = samples.to_image();
+        return draw(None, Some(&picture), style, &options, Some(layer));
+    }
+    draw(Some(samples), None, style, &options, Some(layer))
 }
 
 /// Like [`render_samples_into`] for a `layer` that may hold anything (an
@@ -227,9 +246,9 @@ pub fn render_samples_over(samples: &Samples, style: Style, options: &Options, l
 /// `at` in the sample grid of `options.cols` x `options.rows` cells) in a
 /// style without text: the same bytes as [`Samples::from_yuv420`] and
 /// [`render_samples_over`], drawn into `layer` (which may hold an old
-/// picture; [`layer_size`]'s pixels). The mini style at one pixel a letter
-/// (4x video) goes in one pass, without samples or text cells. False for a
-/// style with text: draw those with [`render_samples_over`].
+/// picture; [`layer_size`]'s pixels), a row of cells at a time, without
+/// samples of the whole frame. False for a style with text: draw those with
+/// [`render_samples_over`].
 pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), style: Style, options: &Options, layer: &mut [u8]) -> bool {
     if style != Style::Mini {
         return false;
@@ -250,8 +269,7 @@ pub fn render_yuv420_layer(planes: &[u8], size: (u32, u32), at: (usize, usize), 
             return true;
         }
     }
-    let samples = Samples::from_yuv420(planes, size.0, size.1, cols, rows, at.0, at.1);
-    layers::mini(&samples, layers::Canvas::new(layer, width as u32, height as u32), c, layers::MINI_COLOUR.0, layers::MINI_COLOUR.1, options.premultiplied);
+    layers::mini_yuv420(planes, (w, h), at, grid, layers::Canvas::new(layer, width as u32, height as u32), c, options.premultiplied);
     true
 }
 
@@ -342,6 +360,64 @@ impl Drop for Frame {
     }
 }
 
+/// A colour channel in decimal.
+fn push_num(out: &mut Vec<u8>, v: u8) {
+    if v >= 100 {
+        out.push(b'0' + v / 100);
+    }
+    if v >= 10 {
+        out.push(b'0' + v / 10 % 10);
+    }
+    out.push(b'0' + v % 10);
+}
+
+/// `ESC [ 38;2;r;g;b m` (or 48). Written by hand: a full-screen frame sends one
+/// for nearly every cell, and `write!` is too slow for that.
+fn push_colour(out: &mut Vec<u8>, ground: u8, rgb: [u8; 3]) {
+    out.extend_from_slice(&[b'\x1b', b'[', b'3' + ground, b'8', b';', b'2']);
+    for v in rgb {
+        out.push(b';');
+        push_num(out, v);
+    }
+    out.push(b'm');
+}
+
+/// One row of cells, from uncoloured text on: runs of blanks as spaces,
+/// colours written straight out.
+fn write_row(out: &mut Vec<u8>, row: &[Cell]) {
+    let (mut fg, mut bg) = (None, None);
+    let mut c = 0;
+    while c < row.len() {
+        let cell = row[c];
+        if (cell.fg.is_none() && fg.is_some()) || (cell.bg.is_none() && bg.is_some()) {
+            out.extend_from_slice(b"\x1b[0m");
+            (fg, bg) = (None, None);
+        }
+        if cell.fg != fg
+            && let Some(rgb) = cell.fg
+        {
+            push_colour(out, 0, rgb);
+        }
+        if cell.bg != bg
+            && let Some(rgb) = cell.bg
+        {
+            push_colour(out, 1, rgb);
+        }
+        (fg, bg) = (cell.fg, cell.bg);
+        if cell == Cell::BLANK {
+            let start = c;
+            c += 1;
+            while c < row.len() && row[c] == Cell::BLANK {
+                c += 1;
+            }
+            out.resize(out.len() + c - start, b' ');
+        } else {
+            out.extend_from_slice(cell.ch.encode_utf8(&mut [0; 4]).as_bytes());
+            c += 1;
+        }
+    }
+}
+
 impl Frame {
     pub fn cell(&self, col: u16, row: u16) -> Cell {
         self.cells[usize::from(row) * usize::from(self.cols) + usize::from(col)]
@@ -351,9 +427,14 @@ impl Frame {
     /// (`col`, `row`). Colours are only sent when they change; blank cells clear
     /// their colour so the layer shows through.
     pub fn write_text(&self, out: &mut Vec<u8>, col: u16, row: u16) {
+        let cols = usize::from(self.cols);
+        out.reserve(usize::from(self.rows) * (cols + 16));
         for r in 0..self.rows {
+            // the cursor escape is once a row: the formatting machinery is
+            // nothing there, where it is a whole frame of colour changes
             let _ = write!(out, "\x1b[{};{}H\x1b[0m", row + r + 1, col + 1);
-            self.write_row(out, r, self.cols);
+            let start = usize::from(r) * cols;
+            write_row(out, &self.cells[start..start + cols]);
         }
         out.extend_from_slice(b"\x1b[0m");
     }
@@ -362,35 +443,16 @@ impl Frame {
     /// start of the cursor's line, or into a file. Blank cells at the end of a
     /// line are left out.
     pub fn write_lines(&self, out: &mut Vec<u8>) {
+        let cols = usize::from(self.cols);
         for r in 0..self.rows {
-            let end = (0..self.cols).rev().find(|&c| self.cell(c, r) != Cell::BLANK).map_or(0, |c| c + 1);
-            self.write_row(out, r, end);
+            let start = usize::from(r) * cols;
+            let row = &self.cells[start..start + cols];
+            let end = row
+                .iter()
+                .rposition(|cell| *cell != Cell::BLANK)
+                .map_or(0, |c| c + 1);
+            write_row(out, &row[..end]);
             out.extend_from_slice(if end > 0 { b"\x1b[0m\n" } else { b"\n" });
-        }
-    }
-
-    /// The first `cols` cells of row `r`, from uncoloured text on.
-    fn write_row(&self, out: &mut Vec<u8>, r: u16, cols: u16) {
-        let (mut fg, mut bg) = (None, None);
-        for c in 0..cols {
-            let cell = self.cell(c, r);
-            if cell.fg.is_none() && fg.is_some() || cell.bg.is_none() && bg.is_some() {
-                out.extend_from_slice(b"\x1b[0m");
-                (fg, bg) = (None, None);
-            }
-            if cell.fg != fg
-                && let Some([r, g, b]) = cell.fg
-            {
-                let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
-            }
-            if cell.bg != bg
-                && let Some([r, g, b]) = cell.bg
-            {
-                let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
-            }
-            (fg, bg) = (cell.fg, cell.bg);
-            let mut utf8 = [0; 4];
-            out.extend_from_slice(cell.ch.encode_utf8(&mut utf8).as_bytes());
         }
     }
 }

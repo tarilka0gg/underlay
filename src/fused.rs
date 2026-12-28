@@ -30,32 +30,16 @@ impl Fused {
     pub(crate) fn new(cell: (u32, u32), gain: f32, lift: f32) -> Option<Fused> {
         // one pixel a letter: both letters of a cell are 1 px wide, so the
         // left and right letters are the same glyphs
-        if cell.0 != 2 || cell.1 < 2 {
-            return None;
-        }
-        let upper = (cell.1 / 2).max(1);
+        let upper = cell.1 / 2;
         let heights = [upper, cell.1 - upper];
-        if heights.iter().any(|&h| h == 0 || h as usize > MAX_ROWS) {
+        if cell.0 != 2 || upper == 0 || heights[1] as usize > MAX_ROWS || lift.fract() != 0.0 || !(0.0..=255.0).contains(&lift) {
             return None;
         }
-        let ink = [0, 1].map(|half| {
-            let glyphs = crate::layers::mini_glyphs(1, heights[half], 2);
-            (0..heights[half] as usize)
-                .map(|dy| {
-                    let mut row = [0u8; 16];
-                    for (i, g) in glyphs.iter().enumerate().skip(1) {
-                        row[i] = g.as_raw().get(dy).copied().unwrap_or(0);
-                    }
-                    row
-                })
-                .collect::<Vec<_>>()
+        let ink = heights.map(|h| {
+            let glyphs = crate::layers::mini_glyphs(1, h, 2);
+            // a glyph one pixel wide: its bytes are its rows
+            (0..h as usize).map(|dy| std::array::from_fn(|i| glyphs.get(i).map_or(0, |g| g.as_raw()[dy]))).collect::<Vec<_>>()
         });
-        let glyphs_fit = [0, 1].into_iter().all(|half| {
-            crate::layers::mini_glyphs(1, heights[half], 2).iter().all(|g| (g.width(), g.height()) == (1, heights[half]))
-        });
-        if !glyphs_fit || lift.fract() != 0.0 || !(0.0..=255.0).contains(&lift) {
-            return None;
-        }
         // the mini colour as integer arithmetic: a multiplier that gives
         // every entry of its table
         let by_sum = |s: u32| ((s as f32 * 0.5) * gain + lift).clamp(0.0, 255.0) as u8;
@@ -170,13 +154,8 @@ impl Fused {
                 let line = |dy: usize| std::slice::from_raw_parts_mut(out.add((oy + dy) * stride), stride);
                 // the letter's sample rows in the picture
                 let py = (2 * ly).wrapping_sub(top);
-                if 2 * ly < top || py >= down {
-                    for dy in 0..rows {
-                        line(dy).fill(0);
-                    }
-                    continue;
-                }
-                if across == 0 {
+                if py >= down || across == 0 {
+                    // above the picture `py` has wrapped round to far below it
                     for dy in 0..rows {
                         line(dy).fill(0);
                     }
@@ -399,37 +378,5 @@ mod tests {
             let mut layer = vec![0u8; 1696 * 1040 * 4];
             assert!(f.draw(&p, (w, h), (25, 0), (1696, 832), &mut layer, 208, true));
         }
-    }
-}
-
-/// `FRAME=<1696x832 I420 file> cargo test --release one_pass_time -- --ignored --nocapture`
-#[cfg(test)]
-#[test]
-#[ignore]
-fn one_pass_time() {
-    use crate::{Options, Samples, Style, render_samples_over, render_yuv420_layer};
-    let Ok(path) = std::env::var("FRAME") else { return };
-    let p = std::fs::read(path).unwrap();
-    let mut o = Options::new(848, 208, (2, 5));
-    o.premultiplied = true;
-    let mut layer = vec![0u8; 1696 * 1040 * 4];
-    let cpu = || {
-        let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
-        let f: Vec<u64> = stat.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|v| v.parse().unwrap()).collect();
-        (f[0] + f[1]) as f64 * 10.0
-    };
-    for _ in 0..2 {
-        let (t, c) = (std::time::Instant::now(), cpu());
-        for _ in 0..100 {
-            let s = Samples::from_yuv420(&p, 1696, 832, 848, 208, 0, 0);
-            crate::layers::mini_threads_one(|| render_samples_over(&s, Style::Mini, &o, &mut layer));
-        }
-        let two = (t.elapsed().as_secs_f64() * 10.0, (cpu() - c) / 100.0);
-        let (t, c) = (std::time::Instant::now(), cpu());
-        for _ in 0..100 {
-            render_yuv420_layer(&p, (1696, 832), (0, 0), Style::Mini, &o, &mut layer);
-        }
-        let one = (t.elapsed().as_secs_f64() * 10.0, (cpu() - c) / 100.0);
-        eprintln!("two steps {:.2} ms (cpu {:.2} ms)   one pass {:.2} ms (cpu {:.2} ms)", two.0, two.1, one.0, one.1);
     }
 }
