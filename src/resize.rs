@@ -2,6 +2,8 @@
 //! video's own size and enlarges them here, which costs less than the
 //! decoder's scaler and moves a quarter of the bytes through its pipe.
 
+use crate::sample::also_avx2;
+
 /// Bytes of one I420 picture of `w` x `h`.
 pub fn i420_len((w, h): (u32, u32)) -> usize {
     let (w, h) = (w as usize, h as usize);
@@ -51,127 +53,97 @@ fn plane(src: &[u8], (w, h): (usize, usize), dst: &mut [u8], (ow, oh): (usize, u
             if x0 + 1 >= w { (w.saturating_sub(2) as u32, if w >= 2 { 256 } else { 0 }) } else { (x0 as u32, f) }
         })
         .collect();
-    // 16 spare lanes: the vector path reads 8 at a time from each group's start
-    let mut mixed = vec![0i16; w + 16];
+    // 8 spare: the shuffles read 8 values from each group's first
+    let mut mixed = vec![0i16; w + 8];
     #[cfg(target_arch = "x86_64")]
-    let groups = (is_x86_feature_detected!("avx2")).then(|| Groups::new(&across)).flatten();
-    for y in 0..oh {
+    let groups = is_x86_feature_detected!("avx2").then(|| Groups::new(&across)).flatten();
+    for (y, out) in dst.chunks_exact_mut(ow).take(oh).enumerate() {
         let (y0, f) = taps(y, oh, h);
         let y1 = (y0 + 1).min(h - 1);
-        let f = (f / 2) as i16;
-        let (a, b) = (&src[y0 * w..y0 * w + w], &src[y1 * w..y1 * w + w]);
-        for ((m, &p), &q) in mixed.iter_mut().zip(a).zip(b) {
-            *m = i16::from(p) * (128 - f) + i16::from(q) * f;
-        }
-        let row = &mut dst[y * ow..y * ow + ow];
+        mix(&src[y0 * w..][..w], &src[y1 * w..][..w], (f / 2) as i16, &mut mixed);
         #[cfg(target_arch = "x86_64")]
-        if let Some(g) = &groups {
-            // SAFETY: AVX2 is there (checked when the groups were made);
-            // `mixed` has the spare lanes the groups read.
-            unsafe { g.row(&mixed, row) };
-            continue;
-        }
-        for (d, &(x0, f)) in row.iter_mut().zip(&across) {
-            let (p, q) = (i32::from(mixed[x0 as usize]), i32::from(mixed[x0 as usize + 1]));
-            *d = ((p * (256 - f as i32) + q * f as i32 + 16384) >> 15) as u8;
+        // SAFETY: groups are made only where the CPU has AVX2.
+        let done = groups.as_ref().map_or(0, |g| unsafe { g.row(&mixed, out) });
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        for (d, &tap) in out[done..].iter_mut().zip(&across[done..]) {
+            *d = between(&mixed, tap);
         }
     }
 }
 
-/// The across step four outputs at a time: the four take their (first,
-/// next) source samples from within 8 of the group's first, so one byte
-/// shuffle of those 8 lines the pairs up and one multiply-add weighs them.
-/// Only for enlarging (or near it); None otherwise.
+also_avx2! {
+    /// Two rows mixed: `f` of 128 from the second.
+    fn mix(a: &[u8], b: &[u8], f: i16, mixed: &mut [i16]) {
+        for ((m, &p), &q) in mixed.iter_mut().zip(a).zip(b) {
+            *m = i16::from(p) * (128 - f) + i16::from(q) * f;
+        }
+    }
+}
+
+/// One output sample: two neighbours of a mixed row, weighed.
+#[inline]
+fn between(mixed: &[i16], (x0, f): (u32, u32)) -> u8 {
+    let (p, q) = (i32::from(mixed[x0 as usize]), i32::from(mixed[x0 as usize + 1]));
+    ((p * (256 - f as i32) + q * f as i32 + 16384) >> 15) as u8
+}
+
+/// The same across step 16 outputs at a time, four times as fast. When
+/// enlarging, four outputs take their pairs from within 8 source values, so one
+/// byte shuffle lines the pairs up and one multiply-add weighs them.
 #[cfg(target_arch = "x86_64")]
-struct Groups {
-    /// per group: first source sample, shuffle, weights
-    start: Vec<u32>,
-    shuffle: Vec<[i8; 16]>,
-    weights: Vec<[i16; 8]>,
-    /// outputs in whole groups; the rest the plain way
-    whole: usize,
-    across: Vec<(u32, u32)>,
+struct Groups(Vec<Sixteen>);
+
+/// For 16 outputs, four fours: first source value, shuffle, weights.
+#[cfg(target_arch = "x86_64")]
+struct Sixteen {
+    start: [u32; 4],
+    shuffle: [[u8; 16]; 4],
+    weights: [[i16; 8]; 4],
 }
 
 #[cfg(target_arch = "x86_64")]
 impl Groups {
+    /// None when some four reach further than 8 values: shrinking.
     fn new(across: &[(u32, u32)]) -> Option<Groups> {
-        let whole = across.len() / 4 * 4;
-        let (mut start, mut shuffle, mut weights) = (Vec::new(), Vec::new(), Vec::new());
-        for g in across[..whole].chunks_exact(4) {
-            let base = g[0].0;
-            let mut sh = [0i8; 16];
-            let mut wt = [0i16; 8];
-            for (k, &(x0, f)) in g.iter().enumerate() {
-                let at = x0.checked_sub(base)? as usize;
-                if at + 1 >= 8 {
-                    return None;
-                }
-                for (j, lane) in [at, at + 1].into_iter().enumerate() {
-                    sh[4 * k + 2 * j] = (2 * lane) as i8;
-                    sh[4 * k + 2 * j + 1] = (2 * lane + 1) as i8;
-                }
-                wt[2 * k] = (256 - f) as i16;
-                wt[2 * k + 1] = f as i16;
+        let sixteen = |outputs: &[(u32, u32); 16]| {
+            let mut s = Sixteen { start: [0; 4], shuffle: [[0; 16]; 4], weights: [[0; 8]; 4] };
+            for (i, &(x0, f)) in outputs.iter().enumerate() {
+                let (four, k) = (i / 4, i % 4);
+                s.start[four] = outputs[4 * four].0;
+                let at = x0.checked_sub(s.start[four]).filter(|&at| at < 7)? as u8;
+                // the two bytes of value `at`, then of the next
+                s.shuffle[four][4 * k..][..4].copy_from_slice(&[2 * at, 2 * at + 1, 2 * at + 2, 2 * at + 3]);
+                s.weights[four][2 * k..][..2].copy_from_slice(&[(256 - f) as i16, f as i16]);
             }
-            start.push(base);
-            shuffle.push(sh);
-            weights.push(wt);
-        }
-        Some(Groups { start, shuffle, weights, whole, across: across.to_vec() })
+            Some(s)
+        };
+        across.as_chunks::<16>().0.iter().map(sixteen).collect::<Option<_>>().map(Groups)
     }
 
+    /// Writes 16 outputs at a time and returns how many it wrote.
     #[target_feature(enable = "avx2")]
-    unsafe fn row(&self, mixed: &[i16], out: &mut [u8]) {
+    fn row(&self, mixed: &[i16], out: &mut [u8]) -> usize {
         use std::arch::x86_64::*;
-        // SAFETY: each group reads 8 lanes from its start, inside `mixed`
-        // (its spare lanes); writes stay inside `out` (whole groups).
-        unsafe {
-            let round = _mm_set1_epi32(16384);
-            let round8 = _mm256_set1_epi32(16384);
-            // groups g and g + 1 in one register (one per 128-bit half), the
-            // pairs' shuffles and weights next to each other in memory
-            let pair = |g: usize| {
-                let lo = _mm_loadu_si128(mixed.as_ptr().add(self.start[g] as usize).cast());
-                let hi = _mm_loadu_si128(mixed.as_ptr().add(self.start[g + 1] as usize).cast());
-                let v = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-                let pairs = _mm256_shuffle_epi8(v, _mm256_loadu_si256(self.shuffle.as_ptr().add(g).cast()));
-                let sum = _mm256_madd_epi16(pairs, _mm256_loadu_si256(self.weights.as_ptr().add(g).cast()));
-                _mm256_srai_epi32(_mm256_add_epi32(sum, round8), 15)
-            };
-            // in dwords after the packs: [g, g+2, -, - | g+1, g+3, -, -]
-            let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-            let mut g = 0;
-            while g + 4 <= self.start.len() {
-                let (a, b) = (pair(g), pair(g + 2));
-                let bytes = _mm256_packus_epi16(_mm256_packs_epi32(a, b), _mm256_setzero_si256());
-                let bytes = _mm256_permutevar8x32_epi32(bytes, order);
-                _mm_storeu_si128(out.as_mut_ptr().add(4 * g).cast(), _mm256_castsi256_si128(bytes));
-                g += 4;
-            }
-            while g + 2 <= self.start.len() {
-                let two = [g, g + 1].map(|g| {
-                    let v = _mm_loadu_si128(mixed.as_ptr().add(self.start[g] as usize).cast());
-                    let pairs = _mm_shuffle_epi8(v, _mm_loadu_si128(self.shuffle[g].as_ptr().cast()));
-                    let sum = _mm_madd_epi16(pairs, _mm_loadu_si128(self.weights[g].as_ptr().cast()));
-                    _mm_srai_epi32(_mm_add_epi32(sum, round), 15)
-                });
-                let bytes = _mm_packus_epi16(_mm_packs_epi32(two[0], two[1]), _mm_setzero_si128());
-                _mm_storel_epi64(out.as_mut_ptr().add(4 * g).cast(), bytes);
-                g += 2;
-            }
-            for g in g..self.start.len() {
-                for k in 0..4 {
-                    let (x0, f) = self.across[4 * g + k];
-                    let (p, q) = (i32::from(mixed[x0 as usize]), i32::from(mixed[x0 as usize + 1]));
-                    out[4 * g + k] = ((p * (256 - f as i32) + q * f as i32 + 16384) >> 15) as u8;
+        for (s, out) in self.0.iter().zip(out.as_chunks_mut::<16>().0) {
+            // two fours a register, one in each half
+            let two = |i: usize| {
+                let eight = |i: usize| mixed[s.start[i] as usize..][..8].as_ptr().cast();
+                // SAFETY: `eight` checks its 8 values; i + 1 < 4.
+                unsafe {
+                    let v = _mm256_loadu2_m128i(eight(i + 1), eight(i));
+                    let pairs = _mm256_shuffle_epi8(v, _mm256_loadu_si256(s.shuffle[i..i + 2].as_ptr().cast()));
+                    let sum = _mm256_madd_epi16(pairs, _mm256_loadu_si256(s.weights[i..i + 2].as_ptr().cast()));
+                    _mm256_srai_epi32(_mm256_add_epi32(sum, _mm256_set1_epi32(16384)), 15)
                 }
-            }
+            };
+            let bytes = _mm256_packus_epi16(_mm256_packs_epi32(two(0), two(2)), _mm256_setzero_si256());
+            // packing works within halves: put the four fours back in order
+            let bytes = _mm256_permutevar8x32_epi32(bytes, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            // SAFETY: `out` is 16 bytes.
+            unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), _mm256_castsi256_si128(bytes)) };
         }
-        for (x, &(x0, f)) in self.across.iter().enumerate().skip(self.whole) {
-            let (p, q) = (i32::from(mixed[x0 as usize]), i32::from(mixed[x0 as usize + 1]));
-            out[x] = ((p * (256 - f as i32) + q * f as i32 + 16384) >> 15) as u8;
-        }
+        16 * self.0.len()
     }
 }
 
@@ -238,22 +210,5 @@ mod tests {
         let row = &out[..31];
         assert!(row.windows(2).all(|p| p[0] <= p[1]), "{row:?}");
         assert_eq!((row[0], row[30]), (0, 240));
-    }
-}
-
-/// `cargo test --release resize_time -- --ignored --nocapture`
-#[cfg(test)]
-#[test]
-#[ignore]
-fn resize_time() {
-    let from = (854, 480);
-    let src: Vec<u8> = (0..i420_len(from)).map(|i| (i * 7 % 251) as u8).collect();
-    let mut out = Vec::new();
-    for _ in 0..3 {
-        let t = std::time::Instant::now();
-        for _ in 0..100 {
-            resize_yuv420(&src, from, (1645, 832), &mut out);
-        }
-        eprintln!("854x480 -> 1645x832: {:.3} ms", t.elapsed().as_secs_f64() * 10.0);
     }
 }
