@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+All of it by @masodommel (#1).
+
 ### Changed
 - Pictures cost much less CPU, with the same bytes: Braille layers about 80 %
   less than 0.3.0, half-size letters about two thirds (partly transparent
