@@ -33,9 +33,3 @@ required-features = ["viewer"]
 lto = "thin"
 codegen-units = 1
 panic = "abort"
-
-# as_chunks is newer than the Rust this builds with
-[lints.rust]
-unknown_lints = "allow"
-[lints.clippy]
-chunks_exact_to_as_chunks = "allow"
